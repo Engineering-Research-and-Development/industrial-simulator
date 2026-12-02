@@ -96,8 +96,10 @@ def test_one_input_one_output_per_port():
         sim.add_conveyor("loop", port("p", "out"), port("p", "out"), {})
 
 
-def _splitter_sim(cfg, producer_cfg=None, types=("ore",)):
+def _splitter_sim(cfg, producer_cfg=None, types=("ore",), attributes=()):
     sim = basic_sim()
+    if attributes:
+        sim.update_product_type(types[0], {"attributes": [{"attribute": a} for a in attributes]})
     sim.add_asset("producer", "P", {"product_type_id": types[0], "batch_quantity": 1, "interval": 1,
                                     **(producer_cfg or {})}, asset_id="p")
     sim.add_asset("splitter", "SP", cfg, asset_id="sp")
@@ -130,9 +132,9 @@ def test_splitter_extremes(pct, branch):
 
 def test_splitter_conditional_and_missing_attribute():
     rules = [{"attribute": "is_defective", "operator": "eq", "value": True, "branch": "B"},
-             {"attribute": "attributes.grade", "operator": "ge", "value": 5, "branch": "A"}]
+             {"attribute": "attributes.weight", "operator": "ge", "value": 5, "branch": "A"}]
     sim = _splitter_sim({"mode": "conditional", "rules": rules, "fallback_branch": "B"},
-                        producer_cfg={"attributes": {"grade": 7}, "defect_probability": 0.3})
+                        producer_cfg={"attributes": {"weight": 7}, "defect_probability": 0.3}, attributes=("weight",))
     sim.start()
     sim.run_until(300)
     for pid in sim.get_asset("a").received:

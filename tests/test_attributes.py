@@ -3,7 +3,7 @@ by-product mappings, input attribute aggregation, measurement aggregation and pr
 
 import pytest
 
-from conftest import basic_sim, port
+from conftest import basic_sim, define, port
 from industrial_helpers import attribute_sim, furnace_line
 from simulator.errors import ValidationError
 
@@ -21,30 +21,39 @@ def products(sim, type_id):
 def test_attribute_definitions_are_validated():
     sim = basic_sim()
     with pytest.raises(ValidationError):
-        sim.update_product_type("ore", {"attributes": [{"name": "a"}, {"name": "a"}]})
+        sim.update_product_type("ore", {"attributes": [{"attribute": "purity"}, {"attribute": "purity"}]})
+    with pytest.raises(ValidationError):    # enum definitions need their values
+        define(sim, "product-attributes", "g", "enum")
     with pytest.raises(ValidationError):
-        sim.update_product_type("ore", {"attributes": [{"name": "g", "type": "enum"}]})
+        sim.update_product_type("ore", {"attributes": [{"attribute": "temperature", "min": 5, "max": 1}]})
+    with pytest.raises(ValidationError):    # usages may only narrow the catalogue range (purity: 0..1)
+        sim.update_product_type("ore", {"attributes": [{"attribute": "purity", "max": 5}]})
+    with pytest.raises(ValidationError):    # names and types come from the catalogue, never from the usage
+        sim.update_product_type("ore", {"attributes": [{"attribute": "grade", "type": "string"}]})
     with pytest.raises(ValidationError):
-        sim.update_product_type("ore", {"attributes": [{"name": "x", "type": "number", "min": 5, "max": 1}]})
-    sim.update_product_type("ore", {"attributes": [{"name": "grade", "type": "enum", "allowed": ["A", "B"]}]})
+        sim.update_product_type("ore", {"attributes": [{"attribute": "not_in_catalogue"}]})
+    define(sim, "product-attributes", "quality", "enum", constraints={"allowed": ["A", "B"]})
+    sim.update_product_type("ore", {"attributes": [{"attribute": "quality"}]})
     # a mapping must target a defined attribute
     with pytest.raises(ValidationError):
         sim.add_asset("producer", "P", {"product_type_id": "ore", "attribute_mappings": [
             {"attribute": "undefined", "source": "constant", "value": 1}]})
     with pytest.raises(ValidationError):
         sim.add_asset("producer", "P", {"product_type_id": "ore", "attribute_mappings": [
-            {"attribute": "grade", "source": "measurement"}]})     # ref required
+            {"attribute": "quality", "source": "measurement"}]})     # ref required
 
 
 def test_producer_mappings_and_provenance():
     sim = attribute_sim()
+    define(sim, "product-attributes", "lot", "string")
+    define(sim, "product-attributes", "rate")
+    define(sim, "product-attributes", "flag", "boolean", default=False)
+    define(sim, "machine-parameters", "grade", default=0.7)
     sim.update_product_type("ore", {"attributes": [
-        {"name": "purity", "type": "number", "default": 0.9, "min": 0, "max": 1},
-        {"name": "lot", "type": "string"}, {"name": "rate", "type": "number"},
-        {"name": "flag", "type": "boolean", "default": False}]})
+        {"attribute": "purity", "default": 0.9}, {"attribute": "lot"}, {"attribute": "rate"}, {"attribute": "flag"}]})
     sim.industrial.create_type({"id": "mine", "name": "Mine", "kind": "producer",
                                 "config": {"product_type_id": "ore", "interval": 10},
-                                "profile": {"parameters": [{"name": "grade", "type": "number", "default": 0.7}]}})
+                                "profile": {"parameters": [{"parameter": "grade"}]}})
     sim.industrial.deploy("mine", "M", asset_id="p", config={"attribute_mappings": [
         {"attribute": "purity", "source": "parameter", "ref": "grade"},
         {"attribute": "lot", "source": "cycle", "ref": "lot_number"},
@@ -103,11 +112,13 @@ def test_recipe_output_and_byproduct_mappings_are_independent():
 
 def test_input_aggregation_functions():
     sim = basic_sim()
-    sim.update_product_type("ore", {"attributes": [{"name": "w", "type": "number"},
-                                                   {"name": "tag", "type": "string"}]})
-    sim.update_product_type("metal", {"attributes": [
-        {"name": n, "type": "number"} for n in ("w_sum", "w_min", "w_max", "w_avg", "w_count", "w_first")]
-        + [{"name": "tags", "type": "string"}]})
+    numbers = ("w", "w_sum", "w_min", "w_max", "w_avg", "w_count", "w_first")
+    for n in numbers:
+        define(sim, "product-attributes", n)
+    define(sim, "product-attributes", "tag", "string")
+    define(sim, "product-attributes", "tags", "string")
+    sim.update_product_type("ore", {"attributes": [{"attribute": "w"}, {"attribute": "tag"}]})
+    sim.update_product_type("metal", {"attributes": [{"attribute": n} for n in numbers[1:]] + [{"attribute": "tags"}]})
     aggs = ("sum", "min", "max", "avg", "count", "first")
     sim.add_recipe({"id": "r", "name": "r", "processing_time_s": 5,
                     "inputs": [{"product_type_id": "ore", "quantity": 3}],
@@ -142,7 +153,7 @@ def test_mapping_snapshot_is_taken_at_cycle_start_and_survives_round_trip():
     doc = export_scenario(sim)
     outputs = {r["id"]: r for r in doc["recipes"]}["smelt"]["outputs"]
     assert outputs[0]["attribute_mappings"][0]["attribute"] == "temperature"
-    assert {a["name"] for a in {t["id"]: t for t in doc["product_types"]}["metal"]["attributes"]} >= {"grade"}
+    assert {a["attribute"] for a in {t["id"]: t for t in doc["product_types"]}["metal"]["attributes"]} >= {"grade"}
     sim2 = run(load_scenario(json.loads(json.dumps(doc))), 300)
     sim1 = run(sim, 300)
     a = [p.attributes for p in products(sim1, "metal")]

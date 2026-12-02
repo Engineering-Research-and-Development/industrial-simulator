@@ -3,12 +3,15 @@
 All definitions are stored as plain JSON-compatible dicts (pickle- and scenario-friendly). The
 functions in this module turn user input into canonical dicts or raise :class:`ValidationError`.
 
-Profile sections (per asset type and per asset instance)::
+Profile sections (per asset type and per asset instance). Parameters, sensors and composites are
+*usages* of data catalogue definitions (see :mod:`simulator.industrial.catalogue`): they reference a
+definition and only add context-specific settings; name, data type, unit and description come from
+the catalogue::
 
-    parameters  [{name, label, type, unit, default, min, max, allowed, overridable, description}]
-    sensors     [{id, name, quantity, unit, source, model, noise_std, gain, offset, resolution,
-                  min, max, sample_interval_s, filter, external_key, enabled, description}]
-    composites  [{id, name, unit, expression, missing, default, description}]
+    parameters  [{parameter, default, overridable, min, max, allowed}]
+    sensors     [{measurement, source, model, noise_std, gain, offset, resolution, min, max,
+                  sample_interval_s, filter, external_key, enabled}]
+    composites  [{measurement, expression, missing, default}]
     conditions  [{id, name, severity, priority, activation, deactivation, delay_on_s,
                   delay_off_s, effects, action, message, enabled}]
     behaviors   [{id, name, version, output, expression, when, min, max, enabled, description}]
@@ -27,7 +30,10 @@ from ..ids import validate_id
 from .expressions import compile_expression, validate_expression
 
 SECTIONS = ("parameters", "sensors", "composites", "conditions", "behaviors")
-SECTION_KEY = {"parameters": "name", "sensors": "id", "composites": "id", "conditions": "id", "behaviors": "id"}
+SECTION_KEY = {"parameters": "parameter", "sensors": "measurement", "composites": "measurement",
+               "conditions": "id", "behaviors": "id"}
+# Definition metadata owned by the data catalogue: rejected inside usages.
+CATALOGUE_FIELDS = ("label", "name", "type", "data_type", "unit", "quantity", "description", "effective")
 
 VALUE_TYPES = ("number", "integer", "boolean", "string", "enum", "json")
 SENSOR_DATA_TYPES = ("number", "integer", "boolean")
@@ -156,41 +162,58 @@ def coerce_value(defn: dict, value: Any, field: str) -> Any:
     return value
 
 
-def _value_definition(d: dict, field: str, key: str) -> dict:
-    t = _choice(d.get("type"), f"{field}.type", VALUE_TYPES, "number")
-    out = {key: ident(d.get(key), f"{field}.{key}"),
-           "label": _str(d.get("label"), f"{field}.label"),
-           "type": t, "unit": _str(d.get("unit"), f"{field}.unit", max_len=40),
-           "description": _str(d.get("description"), f"{field}.description"),
-           "min": _num(d.get("min"), f"{field}.min", allow_none=True) if t in ("number", "integer") else None,
-           "max": _num(d.get("max"), f"{field}.max", allow_none=True) if t in ("number", "integer") else None,
-           "allowed": None}
+def _reference(d: dict, key: str, alias: str, field: str, owned: tuple = CATALOGUE_FIELDS) -> str:
+    """Catalogue reference of a usage. ``alias`` (legacy key) is accepted when it names the same id."""
+    ref = d.get(key)
+    if ref is None and alias in d:
+        ref = d[alias]
+    elif alias in d and d[alias] != ref:
+        raise ValidationError(f"{field}: '{alias}' and '{key}' reference different definitions")
+    ref = ident(ref, f"{field}.{key}")
+    defined = sorted(k for k in owned if k in d and k != alias)
+    if defined:
+        raise ValidationError(f"{field}: {defined} are defined by the data catalogue entry '{ref}'; "
+                              "edit the catalogue definition instead")
+    return ref
+
+
+def _narrowing(d: dict, field: str) -> dict:
+    out = {"min": _num(d.get("min"), f"{field}.min", allow_none=True),
+           "max": _num(d.get("max"), f"{field}.max", allow_none=True), "allowed": None}
     if out["min"] is not None and out["max"] is not None and out["min"] > out["max"]:
         raise ValidationError(f"{field}: min must not exceed max")
     allowed = d.get("allowed")
-    if t == "enum" or (t == "string" and allowed):
-        allowed = _list(allowed, f"{field}.allowed")
-        if t == "enum" and not allowed:
-            raise ValidationError(f"{field}: enum definitions need a non-empty 'allowed' list")
-        out["allowed"] = list(allowed)
+    if allowed is not None:
+        if not isinstance(allowed, list) or not all(isinstance(a, str) for a in allowed):
+            raise ValidationError(f"{field}.allowed must be a list of strings")
+        out["allowed"] = list(dict.fromkeys(allowed))
     return out
 
 
-# --------------------------------------------------------------------------- profile items
+def _scalar_default(v: Any, field: str) -> Any:
+    if v is None:
+        return None
+    try:
+        json.dumps(v)
+    except (TypeError, ValueError):
+        raise ValidationError(f"{field}.default must be JSON-serialisable") from None
+    return copy.deepcopy(v)
+
+
+# --------------------------------------------------------------------------- profile items (usages)
 
 def normalize_parameter(d: Any, field: str = "parameter") -> dict:
+    """Machine parameter usage: ``{parameter, default, overridable, min, max, allowed}``."""
     d = _obj(d, field)
-    out = _value_definition(d, field, "name")
-    out["overridable"] = bool(d.get("overridable", True))
-    out["effective"] = _choice(d.get("effective"), f"{field}.effective", PARAMETER_BOUNDARIES, "next_cycle")
-    out["default"] = coerce_value(out, d.get("default"), f"{field}.default")
-    if out["default"] is None:
-        raise ValidationError(f"{field}.default is required")
-    return out
+    return {"parameter": _reference(d, "parameter", "name", field),
+            "default": _scalar_default(d.get("default"), field),
+            "overridable": bool(d.get("overridable", True)), **_narrowing(d, field)}
 
 
 def normalize_sensor(d: Any, field: str = "sensor") -> dict:
+    """Sensor usage: a sensor-measurement reference plus instrumentation settings."""
     d = _obj(d, field)
+    sid = _reference(d, "measurement", "id", field)
     model = d.get("model") or {"type": "none"}
     model = _obj(model, f"{field}.model")
     mtype = _choice(model.get("type"), f"{field}.model.type", SENSOR_MODELS, "none")
@@ -220,12 +243,9 @@ def normalize_sensor(d: Any, field: str = "sensor") -> dict:
         if not 0 < a <= 1:
             raise ValidationError(f"{field}.filter.alpha must be within (0, 1]")
         f["alpha"] = a
-    sid = ident(d.get("id"), f"{field}.id")
-    out = {
-        "id": sid, "name": _str(d.get("name"), f"{field}.name", default=sid) or sid,
-        "quantity": _str(d.get("quantity"), f"{field}.quantity", max_len=60),
-        "data_type": _choice(d.get("data_type"), f"{field}.data_type", SENSOR_DATA_TYPES, "number"),
-        "unit": _str(d.get("unit"), f"{field}.unit", max_len=40),
+    nar = _narrowing(d, field)
+    return {
+        "measurement": sid,
         "source": _choice(d.get("source"), f"{field}.source", SENSOR_SOURCES, "auto"),
         "model": m,
         "noise_std": _num(d.get("noise_std", 0.0), f"{field}.noise_std", minimum=0),
@@ -233,29 +253,22 @@ def normalize_sensor(d: Any, field: str = "sensor") -> dict:
         "offset": _num(d.get("offset", 0.0), f"{field}.offset"),
         "resolution": _num(d.get("resolution"), f"{field}.resolution", allow_none=True, minimum=0,
                            exclusive_min=True),
-        "min": _num(d.get("min"), f"{field}.min", allow_none=True),
-        "max": _num(d.get("max"), f"{field}.max", allow_none=True),
+        "min": nar["min"], "max": nar["max"],
         "sample_interval_s": _num(d.get("sample_interval_s", 1.0), f"{field}.sample_interval_s", minimum=0.001),
         "filter": f,
         "external_key": _str(d.get("external_key"), f"{field}.external_key", default=sid, max_len=120) or sid,
         "enabled": bool(d.get("enabled", True)),
-        "description": _str(d.get("description"), f"{field}.description"),
     }
-    if out["min"] is not None and out["max"] is not None and out["min"] > out["max"]:
-        raise ValidationError(f"{field}: min must not exceed max")
-    return out
 
 
 def normalize_composite(d: Any, field: str = "composite") -> dict:
+    """Composite usage: a composite-measurement reference plus the formula used by this asset type."""
     d = _obj(d, field)
-    cid = ident(d.get("id"), f"{field}.id")
     return {
-        "id": cid, "name": _str(d.get("name"), f"{field}.name", default=cid) or cid,
-        "unit": _str(d.get("unit"), f"{field}.unit", max_len=40),
+        "measurement": _reference(d, "measurement", "id", field),
         "expression": validate_expression(d.get("expression"), f"{field}.expression"),
         "missing": _choice(d.get("missing"), f"{field}.missing", MISSING_POLICIES, "skip"),
         "default": _num(d.get("default"), f"{field}.default", allow_none=True),
-        "description": _str(d.get("description"), f"{field}.description"),
     }
 
 
@@ -368,10 +381,12 @@ def profile_is_empty(profile: dict) -> bool:
 
 # --------------------------------------------------------------------------- reference checks
 
-def variable_checker(profile: dict, kind: str, *, extra: Callable[[str], bool] | None = None) -> Callable[[str], bool]:
-    params = {p["name"] for p in profile["parameters"]}
-    sensors = {s["id"] for s in profile["sensors"]}
-    composites = {c["id"] for c in profile["composites"]}
+def variable_checker(profile: dict, kind: str, *, extra: Callable[[str], bool] | None = None,
+                     recipe_params: set[str] | None = None) -> Callable[[str], bool]:
+    """``recipe_params`` (catalogue machine parameters) restricts ``recipe.<id>``; ``None`` allows any."""
+    params = {p["parameter"] for p in profile["parameters"]}
+    sensors = {s["measurement"] for s in profile["sensors"]}
+    composites = {c["measurement"] for c in profile["composites"]}
     conditions = {c["id"] for c in profile["conditions"]}
     features = set(FEATURES.get(kind, ()))
 
@@ -392,7 +407,7 @@ def variable_checker(profile: dict, kind: str, *, extra: Callable[[str], bool] |
         if head == "condition":
             return rest in conditions
         if head == "recipe":
-            return bool(rest)
+            return bool(rest) and (recipe_params is None or rest in recipe_params)
         return bool(extra and extra(v))
 
     return allowed
@@ -400,9 +415,10 @@ def variable_checker(profile: dict, kind: str, *, extra: Callable[[str], bool] |
 
 def composite_order(composites: list[dict]) -> list[str]:
     """Topological evaluation order of composites; raises ValidationError on dependency cycles."""
-    ids = {c["id"] for c in composites}
-    deps = {c["id"]: sorted({v.split(".", 1)[1] for v in compile_expression(c["expression"]).variables
-                             if v.startswith("composite.") and v.split(".", 1)[1] in ids}) for c in composites}
+    ids = {c["measurement"] for c in composites}
+    deps = {c["measurement"]: sorted({v.split(".", 1)[1] for v in compile_expression(c["expression"]).variables
+                                      if v.startswith("composite.") and v.split(".", 1)[1] in ids})
+            for c in composites}
     order: list[str] = []
     state: dict[str, int] = {}
 
@@ -420,25 +436,25 @@ def composite_order(composites: list[dict]) -> list[str]:
         order.append(n)
 
     for c in composites:
-        visit(c["id"], [])
+        visit(c["measurement"], [])
     return order
 
 
-def check_profile(profile: dict, kind: str) -> None:
+def check_profile(profile: dict, kind: str, *, recipe_params: set[str] | None = None) -> None:
     """Cross-reference validation of an *effective* profile for an asset of ``kind``."""
-    sensor_ids = {s["id"] for s in profile["sensors"]}
+    sensor_ids = {s["measurement"] for s in profile["sensors"]}
     for c in profile["composites"]:
-        if c["id"] in sensor_ids:
-            raise ValidationError(f"composite '{c['id']}' clashes with a sensor of the same id")
-    allowed = variable_checker(profile, kind)
+        if c["measurement"] in sensor_ids:
+            raise ValidationError(f"composite '{c['measurement']}' clashes with a sensor of the same id")
+    allowed = variable_checker(profile, kind, recipe_params=recipe_params)
     features = FEATURES.get(kind, ())
     for s in profile["sensors"]:
         m = s["model"]
         for key in ("expression", "target"):
             if key in m:
-                validate_expression(m[key], f"sensor '{s['id']}' model.{key}", allowed)
+                validate_expression(m[key], f"sensor '{s['measurement']}' model.{key}", allowed)
     for c in profile["composites"]:
-        validate_expression(c["expression"], f"composite '{c['id']}'", allowed)
+        validate_expression(c["expression"], f"composite '{c['measurement']}'", allowed)
     composite_order(profile["composites"])
     for c in profile["conditions"]:
         validate_expression(c["activation"], f"condition '{c['id']}' activation", allowed)
@@ -479,19 +495,19 @@ def apply_item_override(section: str, item: dict, patch: dict, field: str) -> di
 # --------------------------------------------------------------------------- product attributes
 
 def normalize_attribute_definition(d: Any, field: str = "attribute") -> dict:
+    """Product attribute usage on a product type: ``{attribute, required, default, min, max, allowed}``."""
     d = _obj(d, field)
-    out = _value_definition(d, field, "name")
-    out["required"] = bool(d.get("required", False))
-    out["default"] = coerce_value(out, d.get("default"), f"{field}.default")
-    return out
+    return {"attribute": _reference(d, "attribute", "name", field),
+            "required": bool(d.get("required", False)),
+            "default": _scalar_default(d.get("default"), field), **_narrowing(d, field)}
 
 
 def normalize_attribute_definitions(raw: Any, field: str = "attributes") -> list[dict]:
     items = [normalize_attribute_definition(a, f"{field}[{i}]") for i, a in enumerate(_list(raw, field))]
-    names = [a["name"] for a in items]
+    names = [a["attribute"] for a in items]
     dup = {n for n in names if names.count(n) > 1}
     if dup:
-        raise ValidationError(f"{field}: duplicate attribute name(s) {sorted(dup)}")
+        raise ValidationError(f"{field}: duplicate attribute(s) {sorted(dup)}")
     return items
 
 
@@ -546,11 +562,9 @@ def normalize_mappings(raw: Any, field: str = "attribute_mappings") -> list[dict
     return items
 
 
-def check_mappings_against_type(mappings: list[dict], attr_defs: list[dict], field: str) -> None:
-    if not attr_defs:
-        return
-    known = {a["name"] for a in attr_defs}
+def check_mappings_against_type(mappings: list[dict], attr_ids: Any, field: str) -> None:
+    known = {a if isinstance(a, str) else a.get("attribute", a.get("name")) for a in attr_ids}
     for m in mappings:
         if m["attribute"] not in known:
-            raise ValidationError(f"{field}: attribute '{m['attribute']}' is not defined on the product type "
-                                  f"(defined: {sorted(known)})")
+            raise ValidationError(f"{field}: attribute '{m['attribute']}' is not declared on the product type "
+                                  f"(declared: {sorted(known)})")

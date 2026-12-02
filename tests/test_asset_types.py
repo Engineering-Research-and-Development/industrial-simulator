@@ -1,8 +1,8 @@
-"""Amendment §2 – asset types, deployment, instance overrides, template updates and config inheritance."""
+"""Amendment Â§2 â€“ asset types, deployment, instance overrides, template updates and config inheritance."""
 
 import pytest
 
-from conftest import basic_sim
+from conftest import basic_sim, define
 from industrial_helpers import FURNACE_PROFILE, attribute_sim, furnace_type
 from simulator.errors import ConflictError, NotFoundError, ValidationError
 
@@ -61,8 +61,9 @@ def test_template_update_requires_explicit_sync_and_preserves_overrides():
     deploy_two(sim)
     hub = sim.industrial
     hub.set_item_override("f2", "sensors", "temp", {"noise_std": 3.0})
+    define(sim, "sensor-measurements", "flow", unit="m3/h")
     prof = {**FURNACE_PROFILE, "sensors": [*FURNACE_PROFILE["sensors"],
-                                           {"id": "flow", "unit": "m3/h", "model": {"type": "constant", "value": 4}}]}
+                                           {"measurement": "flow", "model": {"type": "constant", "value": 4}}]}
     t = hub.update_type("furnace", {"config": {"speed_pct": 90}, "profile": prof, "change_note": "add flow"})
     assert t.version == 2 and t.changelog[-1]["summary"] == "add flow"
     # instances keep their snapshot until synchronised
@@ -127,8 +128,9 @@ def test_local_definitions_extend_template():
     sim = attribute_sim()
     furnace_type(sim)
     hub = sim.industrial
+    define(sim, "sensor-measurements", "vib", unit="mm/s")
     hub.deploy("furnace", "F1", asset_id="f1", config={"recipe_id": "smelt"},
-               local={"sensors": [{"id": "vib", "unit": "mm/s", "model": {"type": "constant", "value": 1}}]})
+               local={"sensors": [{"measurement": "vib", "model": {"type": "constant", "value": 1}}]})
     d = hub.describe("f1")
     assert {s["id"]: s["origin"] for s in d["sensors"]} == {"temp": "template", "pressure": "template",
                                                            "vib": "local"}

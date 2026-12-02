@@ -144,7 +144,7 @@ def test_external_duplicates_are_skipped_and_marked():
     ingest(sim, msg)                                           # duplicate message
     ext = [r for r in s.sensor_rows if r["source"] == "rest"]
     assert len(ext) == 1 and ext[0]["message_id"] == "e1" and ext[0]["value"] == 500
-    assert FURNACE_PROFILE["sensors"][0]["id"] == "temp"
+    assert FURNACE_PROFILE["sensors"][0]["measurement"] == "temp"
 
 
 def test_csv_export_manifest_and_bundle():

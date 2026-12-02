@@ -53,6 +53,7 @@ class Splitter(Asset):
         rules = []
         for i, r in enumerate(rules_raw):
             cond = validate_condition(r, f"rules[{i}]")
+            sim.catalogue.check_condition(cond, f"rules[{i}]")
             branch = r.get("branch")
             if branch not in BRANCHES:
                 raise ValidationError(f"rules[{i}].branch must be 'A' or 'B'")

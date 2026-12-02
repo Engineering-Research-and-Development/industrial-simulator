@@ -77,12 +77,14 @@ def test_instance_override_endpoints(client):
     assert r.status_code == 200
     temp = {s["id"]: s for s in r.json()["sensors"]}["temp"]
     assert temp["sample_interval_s"] == 2 and temp["origin"] == "override"
-    assert c.put("/api/assets/t/overrides/sensors/ghost", json={"unit": "x"}).status_code == 404
+    assert c.put("/api/assets/t/overrides/sensors/ghost", json={"noise_std": 1}).status_code == 404
     r = c.delete("/api/assets/t/overrides/sensors/temp")
     assert {s["id"]: s for s in r.json()["sensors"]}["temp"]["origin"] == "template"
-    r = c.put("/api/assets/t/local", json={"composites": [{"id": "hot", "expression": "sensor.temp > 100"}]})
+    for cid in ("hot", "loop"):
+        assert c.post("/api/catalogue/composite-measurements", json={"id": cid, "name": cid}).status_code == 201
+    r = c.put("/api/assets/t/local", json={"composites": [{"measurement": "hot", "expression": "sensor.temp > 100"}]})
     assert r.status_code == 200 and {x["id"]: x["origin"] for x in r.json()["composites"]}["hot"] == "local"
-    r = c.put("/api/assets/t/local", json={"composites": [{"id": "loop", "expression": "composite.loop + 1"}]})
+    r = c.put("/api/assets/t/local", json={"composites": [{"measurement": "loop", "expression": "composite.loop + 1"}]})
     assert r.status_code == 422
 
 

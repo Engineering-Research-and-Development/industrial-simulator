@@ -1,35 +1,60 @@
 {
-  "format": "industrial-sim-scenario/v1",
+  "format": "industrial-sim-scenario/v2",
   "name": "Scenario C - Instrumented smelting furnaces",
   "description": "Two typed smelting furnaces with temperature/pressure sensors, composite health, working conditions and a behavior; furnace 2 runs hybrid (measurements ingested externally as FURN-2, keys TT101/PT102). Output attributes are mapped from measurements, inputs, conditions and cycle context; a ready-to-start dataset session collects the first hour.",
   "seed": 7,
+  "catalogue": {
+    "product_attributes": [
+      {"id": "purity", "name": "Purity", "description": "Metal purity of the ore.", "data_type": "number", "unit": "fraction", "constraints": {"min": 0, "max": 1}, "default": 0.9},
+      {"id": "supplier", "name": "Supplier", "description": "Raw material supplier.", "data_type": "string"},
+      {"id": "melt_temperature", "name": "Melt temperature", "description": "Average chamber temperature during the melt cycle.", "data_type": "number", "unit": "degC"},
+      {"id": "peak_pressure", "name": "Peak pressure", "description": "Maximum chamber pressure observed during the cycle.", "data_type": "number", "unit": "bar"},
+      {"id": "grade", "name": "Quality grade", "description": "Grade assigned from the thermal health of the cycle.", "data_type": "enum", "constraints": {"allowed": ["A", "B", "C"]}},
+      {"id": "ore_purity", "name": "Ore purity", "description": "Average purity of the ore consumed by the cycle.", "data_type": "number", "unit": "fraction"},
+      {"id": "cold_cycle", "name": "Cold cycle", "description": "True when the furnace was below operating temperature during the cycle.", "data_type": "boolean"},
+      {"id": "lot", "name": "Lot", "description": "Lot number of the production cycle.", "data_type": "string"},
+      {"id": "source_cycle", "name": "Source cycle", "description": "Identifier of the production cycle that created the product.", "data_type": "string"},
+      {"id": "furnace", "name": "Furnace", "description": "Identifier of the furnace that processed the product.", "data_type": "string"}
+    ],
+    "machine_parameters": [
+      {"id": "setpoint", "name": "Temperature setpoint", "description": "Target chamber temperature of the furnace.", "data_type": "number", "unit": "degC", "constraints": {"min": 800, "max": 1700}, "default": 1450}
+    ],
+    "sensor_measurements": [
+      {"id": "temp", "name": "Chamber temperature", "description": "Chamber temperature measured by the furnace thermocouple.", "data_type": "number", "unit": "degC", "quantity": "temperature"},
+      {"id": "pressure", "name": "Chamber pressure", "description": "Chamber pressure measured by the furnace pressure transmitter.", "data_type": "number", "unit": "bar", "quantity": "pressure", "constraints": {"min": 0.8, "max": 2.0}}
+    ],
+    "composite_measurements": [
+      {"id": "health", "name": "Thermal health", "description": "Thermal health index (0-1): chamber temperature relative to the setpoint.", "data_type": "number"},
+      {"id": "temp_f", "name": "Temperature (F)", "description": "Chamber temperature in degrees Fahrenheit.", "data_type": "number", "unit": "degF", "quantity": "temperature"}
+    ]
+  },
   "product_types": [
     {
       "id": "ore",
       "name": "Iron ore",
       "attributes": [
-        {"name": "purity", "type": "number", "unit": "fraction", "min": 0, "max": 1, "default": 0.9},
-        {"name": "supplier", "type": "string", "default": "north-mine"}
+        {"attribute": "purity"},
+        {"attribute": "supplier", "default": "north-mine"}
       ]
     },
     {
       "id": "metal",
       "name": "Metal ingot",
       "attributes": [
-        {"name": "melt_temperature", "type": "number", "unit": "degC"},
-        {"name": "peak_pressure", "type": "number", "unit": "bar"},
-        {"name": "grade", "type": "enum", "allowed": ["A", "B", "C"], "required": true},
-        {"name": "ore_purity", "type": "number", "unit": "fraction"},
-        {"name": "cold_cycle", "type": "boolean"},
-        {"name": "lot", "type": "string"}
+        {"attribute": "melt_temperature"},
+        {"attribute": "peak_pressure"},
+        {"attribute": "grade", "required": true},
+        {"attribute": "ore_purity"},
+        {"attribute": "cold_cycle"},
+        {"attribute": "lot"}
       ]
     },
     {
       "id": "slag",
       "name": "Slag",
       "attributes": [
-        {"name": "source_cycle", "type": "string"},
-        {"name": "furnace", "type": "string"}
+        {"attribute": "source_cycle"},
+        {"attribute": "furnace"}
       ]
     }
   ],
@@ -77,21 +102,18 @@
       "config": {"speed_pct": 80},
       "profile": {
         "parameters": [
-          {"name": "setpoint", "label": "Temperature setpoint", "type": "number", "unit": "degC",
-           "default": 1450, "min": 800, "max": 1700}
+          {"parameter": "setpoint", "default": 1450}
         ],
         "sensors": [
-          {"id": "temp", "name": "Chamber temperature", "quantity": "temperature", "unit": "degC",
-           "external_key": "TT101", "sample_interval_s": 5, "noise_std": 4, "resolution": 0.1,
+          {"measurement": "temp", "external_key": "TT101", "sample_interval_s": 5, "noise_std": 4, "resolution": 0.1,
            "model": {"type": "first_order", "target": "param.setpoint", "time_constant_s": 60, "initial": 25}},
-          {"id": "pressure", "name": "Chamber pressure", "quantity": "pressure", "unit": "bar",
-           "external_key": "PT102", "sample_interval_s": 10, "noise_std": 0.02,
+          {"measurement": "pressure", "external_key": "PT102", "sample_interval_s": 10, "noise_std": 0.02,
            "model": {"type": "expression", "expression": "1.0 + 0.3 * clamp(sensor.temp / param.setpoint, 0, 1)"},
-           "min": 0.8, "max": 2.0, "filter": {"type": "ema", "alpha": 0.3}}
+           "filter": {"type": "ema", "alpha": 0.3}}
         ],
         "composites": [
-          {"id": "health", "name": "Thermal health", "expression": "clamp(sensor.temp / param.setpoint, 0, 1)"},
-          {"id": "temp_f", "name": "Temperature (F)", "unit": "degF", "expression": "sensor.temp * 1.8 + 32"}
+          {"measurement": "health", "expression": "clamp(sensor.temp / param.setpoint, 0, 1)"},
+          {"measurement": "temp_f", "expression": "sensor.temp * 1.8 + 32"}
         ],
         "conditions": [
           {"id": "cold", "severity": "warning", "activation": "sensor.temp < param.setpoint * 0.9",
@@ -135,13 +157,13 @@
       "industrial": {"type_id": "furnace", "type_version": 1, "template": {
         "config": {"speed_pct": 80},
         "profile": {
-          "parameters": [{"name": "setpoint", "label": "Temperature setpoint", "type": "number", "unit": "degC", "default": 1450, "min": 800, "max": 1700}],
+          "parameters": [{"parameter": "setpoint", "default": 1450}],
           "sensors": [
-            {"id": "temp", "name": "Chamber temperature", "quantity": "temperature", "unit": "degC", "external_key": "TT101", "sample_interval_s": 5, "noise_std": 4, "resolution": 0.1, "model": {"type": "first_order", "target": "param.setpoint", "time_constant_s": 60, "initial": 25}},
-            {"id": "pressure", "name": "Chamber pressure", "quantity": "pressure", "unit": "bar", "external_key": "PT102", "sample_interval_s": 10, "noise_std": 0.02, "model": {"type": "expression", "expression": "1.0 + 0.3 * clamp(sensor.temp / param.setpoint, 0, 1)"}, "min": 0.8, "max": 2.0, "filter": {"type": "ema", "alpha": 0.3}}],
+            {"measurement": "temp", "external_key": "TT101", "sample_interval_s": 5, "noise_std": 4, "resolution": 0.1, "model": {"type": "first_order", "target": "param.setpoint", "time_constant_s": 60, "initial": 25}},
+            {"measurement": "pressure", "external_key": "PT102", "sample_interval_s": 10, "noise_std": 0.02, "model": {"type": "expression", "expression": "1.0 + 0.3 * clamp(sensor.temp / param.setpoint, 0, 1)"}, "filter": {"type": "ema", "alpha": 0.3}}],
           "composites": [
-            {"id": "health", "name": "Thermal health", "expression": "clamp(sensor.temp / param.setpoint, 0, 1)"},
-            {"id": "temp_f", "name": "Temperature (F)", "unit": "degF", "expression": "sensor.temp * 1.8 + 32"}],
+            {"measurement": "health", "expression": "clamp(sensor.temp / param.setpoint, 0, 1)"},
+            {"measurement": "temp_f", "expression": "sensor.temp * 1.8 + 32"}],
           "conditions": [
             {"id": "cold", "severity": "warning", "activation": "sensor.temp < param.setpoint * 0.9", "deactivation": "sensor.temp > param.setpoint * 0.92", "delay_on_s": 5, "message": "Furnace below operating temperature", "effects": [{"target": "processing_time_s", "op": "multiply", "value": 1.5}, {"target": "defect_probability", "op": "add", "value": 0.05}]},
             {"id": "overpressure", "severity": "critical", "activation": "sensor.pressure > 1.8", "deactivation": "sensor.pressure < 1.6", "action": "block", "message": "Chamber pressure too high"}],
@@ -155,13 +177,13 @@
       "industrial": {"type_id": "furnace", "type_version": 1, "template": {
         "config": {"speed_pct": 80},
         "profile": {
-          "parameters": [{"name": "setpoint", "label": "Temperature setpoint", "type": "number", "unit": "degC", "default": 1450, "min": 800, "max": 1700}],
+          "parameters": [{"parameter": "setpoint", "default": 1450}],
           "sensors": [
-            {"id": "temp", "name": "Chamber temperature", "quantity": "temperature", "unit": "degC", "external_key": "TT101", "sample_interval_s": 5, "noise_std": 4, "resolution": 0.1, "model": {"type": "first_order", "target": "param.setpoint", "time_constant_s": 60, "initial": 25}},
-            {"id": "pressure", "name": "Chamber pressure", "quantity": "pressure", "unit": "bar", "external_key": "PT102", "sample_interval_s": 10, "noise_std": 0.02, "model": {"type": "expression", "expression": "1.0 + 0.3 * clamp(sensor.temp / param.setpoint, 0, 1)"}, "min": 0.8, "max": 2.0, "filter": {"type": "ema", "alpha": 0.3}}],
+            {"measurement": "temp", "external_key": "TT101", "sample_interval_s": 5, "noise_std": 4, "resolution": 0.1, "model": {"type": "first_order", "target": "param.setpoint", "time_constant_s": 60, "initial": 25}},
+            {"measurement": "pressure", "external_key": "PT102", "sample_interval_s": 10, "noise_std": 0.02, "model": {"type": "expression", "expression": "1.0 + 0.3 * clamp(sensor.temp / param.setpoint, 0, 1)"}, "filter": {"type": "ema", "alpha": 0.3}}],
           "composites": [
-            {"id": "health", "name": "Thermal health", "expression": "clamp(sensor.temp / param.setpoint, 0, 1)"},
-            {"id": "temp_f", "name": "Temperature (F)", "unit": "degF", "expression": "sensor.temp * 1.8 + 32"}],
+            {"measurement": "health", "expression": "clamp(sensor.temp / param.setpoint, 0, 1)"},
+            {"measurement": "temp_f", "expression": "sensor.temp * 1.8 + 32"}],
           "conditions": [
             {"id": "cold", "severity": "warning", "activation": "sensor.temp < param.setpoint * 0.9", "deactivation": "sensor.temp > param.setpoint * 0.92", "delay_on_s": 5, "message": "Furnace below operating temperature", "effects": [{"target": "processing_time_s", "op": "multiply", "value": 1.5}, {"target": "defect_probability", "op": "add", "value": 0.05}]},
             {"id": "overpressure", "severity": "critical", "activation": "sensor.pressure > 1.8", "deactivation": "sensor.pressure < 1.6", "action": "block", "message": "Chamber pressure too high"}],

@@ -335,6 +335,15 @@ class DatasetCollector:
         bad = [t for t in cfg["product_types"] if t not in self.sim.product_types]
         if bad:
             raise ValidationError(f"unknown product type(s) {bad}")
+        cat = self.sim.catalogue
+        bad = [m for m in cfg["measurements"] if not cat.measurement(m)
+               and not ("." in m and cat.measurement(m.split(".", 1)[1]))]
+        if bad:
+            raise ValidationError(f"measurement filter: {bad} are not measurements in the data catalogue "
+                                  "(use '<measurement>' or '<asset>.<measurement>')")
+        bad = [a for a in cfg["attributes"] if a not in cat.ids("product-attributes")]
+        if bad:
+            raise ValidationError(f"attribute filter: {bad} are not product attributes in the data catalogue")
 
     # ------------------------------------------------------------------ lifecycle
     def start(self, sid: str) -> Session:
@@ -692,9 +701,8 @@ class DatasetCollector:
                 if p is None or (types and p.product_type_id not in types):
                     continue
                 products.append(p)
-                pt = self.sim.product_types.get(p.product_type_id)
-                for d in (pt.attributes if pt else []):
-                    attr_units.setdefault(d["name"], d.get("unit") or "")
+                for name, d in self.sim.catalogue.attribute_defs(self.sim, p.product_type_id).items():
+                    attr_units.setdefault(name, d.get("unit") or "")
                 for k in p.attributes:
                     attr_names.setdefault(k, None)
         sel_attrs = cfg["attributes"]
@@ -823,7 +831,9 @@ class DatasetCollector:
             raise ValidationError("datasets must be an object")
         cont = data.get("continuous") or {}
         if cont.get("config") is not None:
-            self.continuous.config = normalize_config(cont["config"])
+            cfg = normalize_config(cont["config"])
+            self._check_refs(cfg)
+            self.continuous.config = cfg
         for raw in data.get("sessions") or []:
             self.create_session({k: v for k, v in raw.items() if k in ("id", "name", "description", "config",
                                                                        "experiment")})

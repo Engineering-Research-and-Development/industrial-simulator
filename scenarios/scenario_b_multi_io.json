@@ -1,8 +1,9 @@
 {
-  "format": "industrial-sim-scenario/v1",
+  "format": "industrial-sim-scenario/v2",
   "name": "Scenario B - Multiple inputs and outputs",
   "description": "A bronze foundry consumes copper, tin and flux and produces bronze ingots plus slag as a by-product; a percentage splitter balances ingots between two warehouses.",
   "seed": 7,
+  "catalogue": {},
   "product_types": [
     {"id": "copper", "name": "Copper cathode"},
     {"id": "tin", "name": "Tin ingot"},

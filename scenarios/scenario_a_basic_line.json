@@ -1,8 +1,14 @@
 {
-  "format": "industrial-sim-scenario/v1",
+  "format": "industrial-sim-scenario/v2",
   "name": "Scenario A - Basic screw production line",
   "description": "Iron billets + coal -> steel -> screws -> quality-check splitter -> accepted / rejected sinks.",
   "seed": 42,
+  "catalogue": {
+    "machine_parameters": [
+      {"id": "furnace_temperature_c", "name": "Furnace temperature", "description": "Furnace temperature requested by a recipe.",
+       "data_type": "number", "unit": "degC", "constraints": {"min": 0, "max": 2000}}
+    ]
+  },
   "product_types": [
     {"id": "iron-billet", "name": "Iron billet", "description": "Raw iron billet"},
     {"id": "coal", "name": "Coal", "description": "Coal unit"},

@@ -22,10 +22,11 @@ from .controller import SimulationController
 from .engine import Simulation
 from .errors import ConflictError, NotFoundError, SimulatorError, StorageError, ValidationError
 from .industrial.asset_types import TYPE_KINDS
+from .industrial.catalogue import KIND_LABELS, KINDS, catalogue_summary, find_usages
 from .industrial.datasets import DATASETS
 from .industrial.ingestion import ingest
 from .industrial.mqtt import MqttIngestor
-from .industrial.units import known_units
+from .industrial.units import known_units, units_by_dimension
 from .integration import IntegrationBridge, create_publisher
 from .scenario import (delete_checkpoint, delete_scenario, export_scenario, list_builtin_scenarios, list_checkpoints,
                        load_checkpoint, load_scenario, new_scenario, read_builtin_scenario, rename_scenario_file,
@@ -169,6 +170,8 @@ def create_app(service: SimulationService | None = None) -> FastAPI:
     @app.exception_handler(SimulatorError)
     async def _sim_error(_: Request, exc: SimulatorError):
         content = {"error": type(exc).__name__, "detail": str(exc) or type(exc).__name__}
+        if getattr(exc, "report", None) is not None:  # MigrationError: conflicts of a legacy scenario
+            content["migration"] = exc.report
         if isinstance(exc, StorageError):
             log.error("storage error: %s (%s)", exc, exc.hint)
             if exc.hint:
@@ -478,7 +481,7 @@ def create_app(service: SimulationService | None = None) -> FastAPI:
             sim = load_scenario(body_dict(payload))
             svc.install_simulation(sim, "idle")
             svc.scenario_id = None
-            return {"ok": True, "name": sim.name, "assets": len(sim.assets)}
+            return {"ok": True, "name": sim.name, "assets": len(sim.assets), "migration": sim.migration_report}
 
     @app.get("/api/scenarios")
     def scenarios():
@@ -566,7 +569,7 @@ def create_app(service: SimulationService | None = None) -> FastAPI:
             sim = load_scenario(read_builtin_scenario(scenario_id, svc.scenario_dir))
             svc.install_simulation(sim, "idle")
             svc.scenario_id = scenario_id
-            return {"ok": True, "name": sim.name, "assets": len(sim.assets)}
+            return {"ok": True, "name": sim.name, "assets": len(sim.assets), "migration": sim.migration_report}
 
     @app.get("/api/storage")
     def storage_info():
@@ -804,6 +807,49 @@ def create_app(service: SimulationService | None = None) -> FastAPI:
     @app.get("/api/units")
     def units():
         return known_units()
+
+    @app.get("/api/units/dimensions")
+    def unit_dimensions():
+        return units_by_dimension()
+
+    # ------------------------------------------------------------------ data catalogue
+    @app.get("/api/catalogue")
+    def catalogue_all():
+        """Every definition of the scenario's data catalogue, grouped by kind, with usage counts."""
+        with lock:
+            return {"kinds": {k: KIND_LABELS[k] for k in KINDS}, **catalogue_summary(svc.sim)}
+
+    @app.get("/api/catalogue/{kind}")
+    def catalogue_list(kind: str, include_deprecated: bool = True):
+        with lock:
+            return svc.sim.catalogue.list(kind, include_deprecated=include_deprecated)
+
+    @app.post("/api/catalogue/{kind}", status_code=201)
+    def catalogue_create(kind: str, payload: Any = Body(...)):
+        with lock:
+            return svc.sim.catalogue.create(svc.sim, kind, body_dict(payload)).to_dict()
+
+    @app.get("/api/catalogue/{kind}/{def_id}")
+    def catalogue_get(kind: str, def_id: str):
+        with lock:
+            return {**svc.sim.catalogue.get(kind, def_id).to_dict(), "usages": find_usages(svc.sim, kind, def_id)}
+
+    @app.put("/api/catalogue/{kind}/{def_id}")
+    def catalogue_update(kind: str, def_id: str, payload: Any = Body(...)):
+        with lock:
+            return svc.sim.catalogue.update(svc.sim, kind, def_id, body_dict(payload)).to_dict()
+
+    @app.delete("/api/catalogue/{kind}/{def_id}", status_code=204)
+    def catalogue_delete(kind: str, def_id: str):
+        with lock:
+            svc.sim.catalogue.delete(svc.sim, kind, def_id)
+        return Response(status_code=204)
+
+    @app.get("/api/catalogue/{kind}/{def_id}/usages")
+    def catalogue_usages(kind: str, def_id: str):
+        with lock:
+            svc.sim.catalogue.get(kind, def_id)
+            return find_usages(svc.sim, kind, def_id)
 
     # ------------------------------------------------------------------ external ingestion
     @app.post("/api/ingestion/events")

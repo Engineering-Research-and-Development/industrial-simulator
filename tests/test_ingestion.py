@@ -11,8 +11,8 @@ from simulator.industrial.ingestion import ingest
 from simulator.industrial.mqtt import MqttIngestor, normalize_mqtt_config
 
 EXTERNAL_PROFILE = {
-    "sensors": [{"id": "temp", "unit": "degC", "external_key": "TT101"},
-                {"id": "pressure", "unit": "bar", "source": "simulated", "model": {"type": "constant", "value": 2.0},
+    "sensors": [{"measurement": "temp", "external_key": "TT101"},
+                {"measurement": "pressure", "source": "simulated", "model": {"type": "constant", "value": 2.0},
                  "sample_interval_s": 10}],
     "conditions": [{"id": "overheat", "severity": "critical", "activation": "sensor.temp > 1000",
                     "deactivation": "sensor.temp < 950", "action": "block"}],

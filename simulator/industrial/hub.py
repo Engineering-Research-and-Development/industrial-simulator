@@ -209,7 +209,37 @@ class IndustrialHub:
                 cls.parse_config(raw, self.sim)
             except ValidationError as exc:
                 raise ValidationError(f"asset type configuration: {exc}") from None
-        check_profile(t.profile, t.kind)
+        self.resolve_checked(t.profile, t.kind, f"asset type '{t.id}'")
+
+    # ================================================================== data catalogue resolution
+    def recipe_variables(self) -> set[str]:
+        return self.sim.catalogue.ids("machine-parameters") | {"processing_time_s"}
+
+    def resolve_checked(self, profile: dict, kind: str, where: str) -> dict:
+        """Resolve profile usages against the data catalogue and cross-check references."""
+        try:
+            prof = self.sim.catalogue.resolve_profile(profile)
+            check_profile(prof, kind, recipe_params=self.recipe_variables())
+        except ValidationError as exc:
+            raise ValidationError(f"{where}: {exc}") from None
+        return prof
+
+    def _effective(self, b: AssetBinding) -> tuple[dict, list[str]]:
+        prof, problems = effective_profile(b)
+        return self.sim.catalogue.resolve_profile(prof), problems
+
+    def effective(self, asset_id: str) -> dict:
+        """Validated, catalogue-resolved effective profile of an instance."""
+        asset = self.sim.get_asset(asset_id)
+        prof, _ = effective_profile(self.binding(asset_id))
+        return self.resolve_checked(prof, asset.kind, f"asset '{asset_id}'")
+
+    def on_catalogue_changed(self) -> None:
+        """Refresh runtime profiles after a catalogue definition changed (names, units, constraints)."""
+        for aid, b in list(self.bindings.items()):
+            if aid in self.sim.assets:
+                prof, problems = self._effective(b)
+                self._refresh(aid, prof, problems, b)
 
     def create_type(self, data: dict) -> AssetType:
         t = AssetType.from_dict({**(data or {}), "version": 1})
@@ -341,7 +371,7 @@ class IndustrialHub:
         prof, _ = effective_profile(cur)
         b = AssetBinding(local=prof)
         b.overrides["parameters"] = {k: v for k, v in cur.overrides.get("parameters", {}).items()
-                                     if any(p["name"] == k for p in prof["parameters"])}
+                                     if any(p["parameter"] == k for p in prof["parameters"])}
         self._commit(asset, b, reason=f"detached from asset type {cur.type_id}")
         return self.describe(asset_id)
 
@@ -394,14 +424,11 @@ class IndustrialHub:
     def _commit(self, asset, b: AssetBinding, *, reason: str | None, initial: bool = False,
                 details: dict | None = None) -> None:
         """Validate a candidate binding and make it effective (raises without side effects)."""
-        prof, problems = effective_profile(b)
-        try:
-            check_profile(prof, asset.kind)
-        except ValidationError as exc:
-            raise ValidationError(f"asset '{asset.id}': {exc}") from None
-        typed = {p["name"] for p in b.template["profile"]["parameters"]}
+        raw, problems = effective_profile(b)
+        prof = self.resolve_checked(raw, asset.kind, f"asset '{asset.id}'")
         if b.overrides.get("parameters"):
-            known = {k: v for k, v in b.overrides["parameters"].items() if any(p["name"] == k for p in prof["parameters"])}
+            known = {k: v for k, v in b.overrides["parameters"].items()
+                     if any(p["parameter"] == k for p in prof["parameters"])}
             if known:
                 b.overrides["parameters"] = {**b.overrides["parameters"],
                                              **validate_parameter_values(prof, known, typed_names=set())}
@@ -478,7 +505,7 @@ class IndustrialHub:
         if rt is None:
             raise ValidationError(f"asset '{asset_id}' has no parameters")
         b = copy.deepcopy(self.binding(asset_id))
-        typed = {p["name"] for p in b.template["profile"]["parameters"]}
+        typed = {p["parameter"] for p in b.template["profile"]["parameters"]}
         vals = validate_parameter_values(rt.profile, values, typed_names=typed if origin == "user" else set())
         b.overrides["parameters"] = {**b.overrides.get("parameters", {}), **vals}
         self._commit(asset, b, reason=f"parameters changed ({origin})", details={"origin": origin})
@@ -543,7 +570,7 @@ class IndustrialHub:
         error = None
         try:
             prof, _ = effective_profile(new_b)
-            check_profile(prof, asset.kind)
+            self.resolve_checked(prof, asset.kind, f"asset '{asset_id}'")
         except ValidationError as exc:
             error = str(exc)
         return {"asset_id": asset_id, "type_id": t.id, "from_version": b.type_version, "to_version": t.version,
@@ -564,12 +591,14 @@ class IndustrialHub:
                 if k not in keys:
                     dropped.append(f"{s}.{k}")
                     nb.overrides[s].pop(k)
-        pdefs = {p["name"]: p for p in t.profile["parameters"]} | {p["name"]: p for p in nb.local["parameters"]}
+        pdefs = {p["parameter"]: p for p in t.profile["parameters"]} | {p["parameter"]: p
+                                                                       for p in nb.local["parameters"]}
         for k in list(nb.overrides["parameters"]):
             d = pdefs.get(k)
             try:
                 if d is None:
                     raise ValidationError("removed")
+                d = self.sim.catalogue.resolve_parameter(d)
                 nb.overrides["parameters"][k] = coerce_value(d, nb.overrides["parameters"][k], k)
             except ValidationError:
                 dropped.append(f"parameters.{k}")
@@ -593,7 +622,7 @@ class IndustrialHub:
         target = {**copy.deepcopy(t.config), **copy.deepcopy(nb.overrides["config"])}
         patch = {k: v for k, v in target.items() if asset.config.get(k) != v}
         prof, _ = effective_profile(nb)
-        check_profile(prof, asset.kind)
+        self.resolve_checked(prof, asset.kind, f"asset '{asset_id}'")
         if patch:
             self.sim.update_config(asset_id, patch, origin="template")
         self._track_config_overrides(asset, nb, keep_existing=True)
@@ -1220,8 +1249,7 @@ class IndustrialHub:
                            external: dict | None = None) -> tuple[dict, dict]:
         """Evaluate attribute mappings for one output product. Returns (attributes, provenance)."""
         sim = self.sim
-        pt = sim.product_types.get(product_type_id)
-        defs = {a["name"]: a for a in (getattr(pt, "attributes", None) or [])}
+        defs = sim.catalogue.attribute_defs(sim, product_type_id)
         attrs: dict[str, Any] = {}
         prov: dict[str, dict] = {}
         base = {"asset_id": asset.id, "cycle_id": cycle.id if cycle else None, "evaluated_at": sim.now}
@@ -1282,6 +1310,12 @@ class IndustrialHub:
             attrs[name] = value
             prov[name] = p
         for k, v in (external or {}).items():
+            if k not in defs:
+                self.stats["mapping_errors"] += 1
+                prov[k] = {**base, "kind": "external", "source_type": "external", "status": "undefined",
+                           "error": f"'{k}' is not an attribute of product type '{product_type_id}'",
+                           "rejected_value": _jsonable(v)}
+                continue
             if k in defs:
                 try:
                     v = coerce_value(defs[k], v, f"attribute '{k}'")
@@ -1379,7 +1413,7 @@ class IndustrialHub:
         b = self.binding(asset_id)
         t = self.asset_types.get(b.type_id) if b.type_id else None
         rt = self.runtime.get(asset_id)
-        prof, problems = effective_profile(b)
+        prof, problems = self._effective(b)
         tpl_keys = {s: {it[SECTION_KEY[s]] for it in b.template["profile"][s]} for s in SECTIONS}
         sections = {}
         for s in SECTIONS:
@@ -1455,7 +1489,7 @@ class IndustrialHub:
             profile, kind = t.profile, t.kind
         else:
             profile = empty_profile()
-        allowed = variable_checker(profile, kind) if kind else None
+        allowed = variable_checker(profile, kind, recipe_params=self.recipe_variables()) if kind else None
         try:
             src = validate_expression(expression, "expression", allowed)
         except ValidationError as exc:

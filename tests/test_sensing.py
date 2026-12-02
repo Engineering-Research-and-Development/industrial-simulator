@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from conftest import basic_sim, port
+from conftest import basic_sim, define, port
 from industrial_helpers import attribute_sim, furnace_line, furnace_type
 from simulator.errors import ValidationError
 from simulator.industrial.expressions import EvaluationError, MissingValue, compile_expression
@@ -68,18 +68,27 @@ def test_sensor_validation_and_missing_values():
     hub = sim.industrial
     with pytest.raises(ValidationError):
         hub.create_type({"id": "x", "name": "x", "kind": "transformer",
-                         "profile": {"sensors": [{"id": "t", "min": 10, "max": 0}]}})
+                         "profile": {"sensors": [{"measurement": "temp", "min": 10, "max": 0}]}})
     with pytest.raises(ValidationError):
         hub.create_type({"id": "x", "name": "x", "kind": "transformer",
-                         "profile": {"sensors": [{"id": "bad id"}]}})
+                         "profile": {"sensors": [{"measurement": "bad id"}]}})
     with pytest.raises(ValidationError):
         hub.create_type({"id": "x", "name": "x", "kind": "transformer",
-                         "profile": {"sensors": [{"id": "t"}, {"id": "t"}]}})
+                         "profile": {"sensors": [{"measurement": "temp"}, {"measurement": "temp"}]}})
+    with pytest.raises(ValidationError, match="not defined in the data catalogue"):
+        hub.create_type({"id": "x", "name": "x", "kind": "transformer",
+                         "profile": {"sensors": [{"measurement": "undeclared"}]}})
+    with pytest.raises(ValidationError, match="defined by the data catalogue"):    # no inline units
+        hub.create_type({"id": "x", "name": "x", "kind": "transformer",
+                         "profile": {"sensors": [{"measurement": "temp", "unit": "degF"}]}})
+    define(sim, "sensor-measurements", "ext")
+    define(sim, "composite-measurements", "twice")
+    define(sim, "composite-measurements", "safe")
     # a composite over a sensor with no model has no value (missing input) rather than raising
     hub.create_type({"id": "x", "name": "x", "kind": "producer", "config": {"product_type_id": "ore"},
-                     "profile": {"sensors": [{"id": "ext", "source": "external"}],
-                                 "composites": [{"id": "twice", "expression": "sensor.ext * 2"},
-                                                {"id": "safe", "expression": "sensor.ext * 2", "missing": "default",
+                     "profile": {"sensors": [{"measurement": "ext", "source": "external"}],
+                                 "composites": [{"measurement": "twice", "expression": "sensor.ext * 2"},
+                                                {"measurement": "safe", "expression": "sensor.ext * 2", "missing": "default",
                                                  "default": -1}]}})
     hub.deploy("x", "P", asset_id="p")
     sim.add_asset("sink", "S", {}, asset_id="s")
@@ -93,10 +102,12 @@ def test_sensor_validation_and_missing_values():
 
 def test_composite_cycles_are_rejected():
     sim = basic_sim()
+    for cid in "abc":
+        define(sim, "composite-measurements", cid)
     with pytest.raises(ValidationError, match="cycle"):
         sim.industrial.create_type({"id": "x", "name": "x", "kind": "transformer", "profile": {"composites": [
-            {"id": "a", "expression": "composite.c"}, {"id": "b", "expression": "composite.a"},
-            {"id": "c", "expression": "composite.b"}]}})
+            {"measurement": "a", "expression": "composite.c"}, {"measurement": "b", "expression": "composite.a"},
+            {"measurement": "c", "expression": "composite.b"}]}})
 
 
 def test_cycle_measurement_aggregation_is_recorded_on_cycles():
@@ -139,8 +150,9 @@ def test_condition_thresholds_hysteresis_and_effects():
 
 def test_condition_delay_and_configurable_severity():
     sim = attribute_sim()
-    prof = {"parameters": [{"name": "limit", "type": "number", "default": 100}],
-            "sensors": [{"id": "temp", "model": {"type": "expression", "expression": "t"},
+    define(sim, "machine-parameters", "limit", default=100)
+    prof = {"parameters": [{"parameter": "limit"}],
+            "sensors": [{"measurement": "temp", "model": {"type": "expression", "expression": "t"},
                          "sample_interval_s": 1}],
             "conditions": [{"id": "hot", "severity": "critical", "activation": "sensor.temp > param.limit",
                             "delay_on_s": 10, "action": "block"}]}
@@ -168,7 +180,7 @@ def test_condition_delay_and_configurable_severity():
 
 def test_stop_action_stops_and_restarts_asset():
     sim = attribute_sim()
-    prof = {"sensors": [{"id": "temp", "model": {"type": "expression", "expression": "200 if 50 < t < 80 else 20"},
+    prof = {"sensors": [{"measurement": "temp", "model": {"type": "expression", "expression": "200 if 50 < t < 80 else 20"},
                          "sample_interval_s": 1}],
             "conditions": [{"id": "hot", "severity": "critical", "activation": "sensor.temp > 100",
                             "action": "stop"}]}
@@ -184,7 +196,8 @@ def test_stop_action_stops_and_restarts_asset():
 # ---------------------------------------------------------------- behavior models
 def test_behavior_maps_parameters_to_features_and_is_snapshotted():
     sim = attribute_sim()
-    prof = {"parameters": [{"name": "power", "type": "number", "default": 50, "min": 0, "max": 100}],
+    define(sim, "machine-parameters", "power", unit="%", constraints={"min": 0, "max": 100}, default=50)
+    prof = {"parameters": [{"parameter": "power"}],
             "behaviors": [{"id": "speed_from_power", "output": "speed_pct", "expression": "param.power * 2",
                            "min": 10, "max": 100, "version": 3},
                           {"id": "quality", "output": "quality_score", "expression": "self - 0.1"}]}
@@ -208,8 +221,10 @@ def test_behavior_maps_parameters_to_features_and_is_snapshotted():
 
 def test_behavior_invalid_inputs_fall_back_to_nominal():
     sim = attribute_sim()
-    prof = {"parameters": [{"name": "power", "type": "number", "default": 50}],
-            "sensors": [{"id": "ext", "source": "external"}],
+    define(sim, "machine-parameters", "power", default=50)
+    define(sim, "sensor-measurements", "ext")
+    prof = {"parameters": [{"parameter": "power"}],
+            "sensors": [{"measurement": "ext", "source": "external"}],
             "behaviors": [{"id": "from_sensor", "output": "speed_pct", "expression": "sensor.ext"},
                           {"id": "ranged", "output": "quality_score", "expression": "0.1",
                            "input_ranges": {"param.power": [60, 100]}},
