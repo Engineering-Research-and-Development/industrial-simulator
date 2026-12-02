@@ -20,10 +20,11 @@ from pathlib import Path
 
 from .assets import Conveyor
 from .engine import DEFAULT_ORDER_ID, Simulation
-from .errors import ConflictError, NotFoundError, ValidationError
+from .errors import ConflictError, NotFoundError, StorageError, ValidationError
+from .storage import BUILTIN_SCENARIO_DIR, DEFAULT_CHECKPOINT_DIR, atomic_write, fs_errors
 
-SCENARIO_DIR = Path(__file__).resolve().parent.parent / "scenarios"
-CHECKPOINT_DIR = Path(__file__).resolve().parent.parent / "checkpoints"
+SCENARIO_DIR = BUILTIN_SCENARIO_DIR
+CHECKPOINT_DIR = DEFAULT_CHECKPOINT_DIR
 _NAME = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 SCENARIO_FORMAT = "industrial-sim-scenario/v1"
 
@@ -110,19 +111,41 @@ def load_scenario(data: dict, *, seed: int | None = None, event_log_limit: int |
     return sim
 
 
+def _parse_scenario_file(path: Path, scenario_id: str) -> dict:
+    with fs_errors(f"read scenario '{scenario_id}'", path):
+        text = path.read_text(encoding="utf-8")
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValidationError(f"scenario file '{path.name}' is not valid JSON "
+                              f"(line {exc.lineno}, column {exc.colno}: {exc.msg})") from None
+    except UnicodeDecodeError:
+        raise ValidationError(f"scenario file '{path.name}' is not UTF-8 text") from None
+    if not isinstance(doc, dict):
+        raise ValidationError(f"scenario file '{path.name}' must contain a JSON object")
+    return doc
+
+
 def list_builtin_scenarios(directory: Path | None = None) -> list[dict]:
+    """List the scenario files. Unreadable or invalid files are reported with ``valid: false`` and an ``error``."""
+    d = directory or SCENARIO_DIR
+    with fs_errors("list scenarios", d):
+        if not d.is_dir():
+            return []
+        paths = sorted(p for p in d.glob("*.json") if _NAME.match(p.stem))
     out = []
-    for path in sorted((directory or SCENARIO_DIR).glob("*.json")):
+    for path in paths:
         try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
-            out.append({"id": path.stem, "name": doc.get("name", path.stem), "description": doc.get("description", "")})
-        except (OSError, json.JSONDecodeError):
-            continue
+            doc = _parse_scenario_file(path, path.stem)
+            out.append({"id": path.stem, "name": doc.get("name", path.stem),
+                        "description": doc.get("description", ""), "valid": True})
+        except (ValidationError, StorageError, NotFoundError) as exc:
+            out.append({"id": path.stem, "name": path.stem, "description": "", "valid": False, "error": str(exc)})
     return out
 
 
 def _scenario_path(scenario_id: str, directory: Path | None = None) -> Path:
-    if not _NAME.match(scenario_id or ""):
+    if not isinstance(scenario_id, str) or not _NAME.match(scenario_id):
         raise ValidationError("scenario id must be 1-64 chars of letters, digits, '_' or '-'")
     return (directory or SCENARIO_DIR) / f"{scenario_id}.json"
 
@@ -130,8 +153,8 @@ def _scenario_path(scenario_id: str, directory: Path | None = None) -> Path:
 def read_builtin_scenario(scenario_id: str, directory: Path | None = None) -> dict:
     path = _scenario_path(scenario_id, directory)
     if not path.is_file():
-        raise NotFoundError(f"unknown scenario '{scenario_id}'")
-    return json.loads(path.read_text(encoding="utf-8"))
+        raise NotFoundError(f"unknown scenario '{scenario_id}' (no file {path.name} in the scenario directory)")
+    return _parse_scenario_file(path, scenario_id)
 
 
 def scenario_exists(scenario_id: str, directory: Path | None = None) -> bool:
@@ -143,23 +166,37 @@ def write_scenario(doc: dict, scenario_id: str, directory: Path | None = None, *
     path = _scenario_path(scenario_id, directory)
     if not overwrite and path.exists():
         raise ConflictError(f"scenario '{scenario_id}' already exists")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
-    return path
+    return atomic_write(path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n",
+                        action=f"save scenario '{scenario_id}'")
 
 
-def rename_scenario_file(old_id: str, new_id: str, directory: Path | None = None) -> Path:
+def rename_scenario_file(old_id: str, new_id: str, directory: Path | None = None, *, doc: dict | None = None) -> Path:
+    """Rename ``old_id`` to ``new_id`` (never overwriting); ``doc`` replaces the content when given."""
     src, dst = _scenario_path(old_id, directory), _scenario_path(new_id, directory)
     if not src.is_file():
         raise NotFoundError(f"unknown scenario '{old_id}'")
     if src == dst:
+        if doc is not None:
+            write_scenario(doc, new_id, directory)
         return dst
     if dst.exists():
         raise ConflictError(f"scenario '{new_id}' already exists")
-    src.replace(dst)
+    if doc is not None:
+        write_scenario(doc, new_id, directory, overwrite=False)
+        with fs_errors(f"remove the old scenario file '{old_id}'", src):
+            src.unlink()
+    else:
+        with fs_errors(f"rename scenario '{old_id}' to '{new_id}'", src):
+            src.replace(dst)
     return dst
+
+
+def delete_scenario(scenario_id: str, directory: Path | None = None) -> None:
+    path = _scenario_path(scenario_id, directory)
+    if not path.is_file():
+        raise NotFoundError(f"unknown scenario '{scenario_id}'")
+    with fs_errors(f"delete scenario '{scenario_id}'", path):
+        path.unlink()
 
 
 def new_scenario(current: Simulation, *, name: str, description: str = "", seed: int | None = None,
@@ -189,25 +226,43 @@ def _checkpoint_path(name: str, directory: Path | None = None) -> Path:
     return (directory or CHECKPOINT_DIR) / f"{name}.ckpt"
 
 
+def dump_simulation(sim: Simulation, path: Path, *, action: str) -> Path:
+    return atomic_write(path, pickle.dumps(sim, protocol=pickle.HIGHEST_PROTOCOL), action=action)
+
+
+def read_simulation(path: Path, *, what: str) -> Simulation:
+    with fs_errors(f"read {what}", path):
+        raw = path.read_bytes()
+    try:
+        sim = pickle.loads(raw)  # trusted, server-written files only
+    except Exception as exc:  # truncated file, incompatible code version, ...
+        raise ValidationError(f"{what} is corrupt or was written by an incompatible simulator version "
+                              f"({type(exc).__name__}: {exc})") from None
+    if not isinstance(sim, Simulation):
+        raise ValidationError(f"{what} does not contain a simulation")
+    return sim
+
+
 def save_checkpoint(sim: Simulation, name: str, directory: Path | None = None) -> Path:
-    path = _checkpoint_path(name, directory)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(pickle.dumps(sim, protocol=pickle.HIGHEST_PROTOCOL))
-    tmp.replace(path)
-    return path
+    return dump_simulation(sim, _checkpoint_path(name, directory), action=f"save checkpoint '{name}'")
 
 
 def load_checkpoint(name: str, directory: Path | None = None) -> Simulation:
     path = _checkpoint_path(name, directory)
     if not path.is_file():
         raise NotFoundError(f"unknown checkpoint '{name}'")
-    sim = pickle.loads(path.read_bytes())  # trusted, server-written files only
-    if not isinstance(sim, Simulation):
-        raise ValidationError("checkpoint does not contain a simulation")
-    return sim
+    return read_simulation(path, what=f"checkpoint '{name}'")
 
 
 def list_checkpoints(directory: Path | None = None) -> list[str]:
     d = directory or CHECKPOINT_DIR
-    return sorted(p.stem for p in d.glob("*.ckpt")) if d.is_dir() else []
+    with fs_errors("list checkpoints", d):
+        return sorted(p.stem for p in d.glob("*.ckpt") if _NAME.match(p.stem)) if d.is_dir() else []
+
+
+def delete_checkpoint(name: str, directory: Path | None = None) -> None:
+    path = _checkpoint_path(name, directory)
+    if not path.is_file():
+        raise NotFoundError(f"unknown checkpoint '{name}'")
+    with fs_errors(f"delete checkpoint '{name}'", path):
+        path.unlink()

@@ -3,6 +3,9 @@ FROM python:3.12-slim
 
 # Optional broker client libraries, e.g. --build-arg EXTRAS="paho-mqtt kafka-python pulsar-client"
 ARG EXTRAS=""
+# uid/gid of the unprivileged user owning /data (match a host user when bind-mounting a directory)
+ARG SIM_UID=10001
+ARG SIM_GID=10001
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -11,19 +14,25 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SIM_HOST=0.0.0.0 \
     SIM_PORT=8000 \
     SIM_SCENARIO=scenario_a_basic_line \
-    SIM_CHECKPOINT_DIR=/data/checkpoints
+    SIM_DATA_DIR=/data
 
 WORKDIR /app
 
 RUN pip install "fastapi>=0.110" "uvicorn[standard]>=0.29" \
     && if [ -n "$EXTRAS" ]; then pip install $EXTRAS; fi
 
+# /app is read-only application code; built-in scenarios in /app/scenarios are seeded into
+# /data/scenarios at startup (never overwriting files already in the volume).
 COPY simulator/ ./simulator/
 COPY scenarios/ ./scenarios/
 COPY web/ ./web/
 
-RUN useradd --system --uid 10001 --home-dir /app sim \
-    && mkdir -p /data/checkpoints && chown -R sim /data
+# All persistent state (scenarios, checkpoints, runs) lives in /data, owned by the runtime user so a
+# fresh named volume is initialised with the right ownership.
+RUN groupadd --system --gid "$SIM_GID" sim \
+    && useradd --system --uid "$SIM_UID" --gid "$SIM_GID" --home-dir /app sim \
+    && mkdir -p /data/scenarios /data/checkpoints /data/runs \
+    && chown -R sim:sim /data && chmod -R u+rwX,g+rwX /data
 USER sim
 
 VOLUME ["/data"]

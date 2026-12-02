@@ -3,4 +3,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 checkpoints/
+runs/
+data/
 prof.out

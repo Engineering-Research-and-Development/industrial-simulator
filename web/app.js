@@ -26,9 +26,14 @@ async function api(method, path, body) {
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   if (res.status === 204) return null;
-  const data = await res.json().catch(() => null);
+  const text = await res.text().catch(() => "");
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
   if (!res.ok) {
-    const msg = data && (data.detail !== undefined ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) : JSON.stringify(data));
+    let msg = data && data.detail !== undefined
+      ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail))
+      : (text.trim() || res.statusText || "request failed");
+    if (data && data.hint) msg += ` (${data.hint})`;
     throw new Error(`${res.status}: ${msg}`);
   }
   return data;
@@ -843,11 +848,19 @@ $("#accel").onchange = () => simCmd("acceleration", { factor: Number($("#accel")
 // ---- scenario files: New (empty plant, keeps catalogues), Save, Save as, Rename
 let currentScenario = { id: null, name: "", saved: false };
 async function refreshScenarioInfo() {
-  const [cur, scs] = await Promise.all([api("GET", "/api/scenarios/current").catch(() => null), api("GET", "/api/scenarios").catch(() => [])]);
+  const fail = (what, fallback) => (e) => { toast(`Cannot list ${what}: ${e.message}`); return fallback; };
+  const [cur, scs, runs] = await Promise.all([api("GET", "/api/scenarios/current").catch(() => null),
+    api("GET", "/api/scenarios").catch(fail("scenarios", [])), api("GET", "/api/runs").catch(fail("runs", []))]);
   if (cur) currentScenario = cur;
   const sel = $("#scenario-select"), keep = sel.value;
-  sel.innerHTML = scs.map((s) => `<option value="${esc(s.id)}">${esc(s.name || s.id)} (${esc(s.id)})</option>`).join("");
+  sel.innerHTML = scs.map((s) => `<option value="${esc(s.id)}" ${s.valid === false ? `title="${esc(s.error)}"` : ""}>${
+    esc(s.name || s.id)} (${esc(s.id)})${s.valid === false ? " ⚠ invalid" : ""}</option>`).join("");
   sel.value = scs.some((s) => s.id === currentScenario.id) ? currentScenario.id : keep;
+  const rsel = $("#run-select"), rkeep = rsel.value;
+  rsel.innerHTML = runs.length ? runs.map((r) => `<option value="${esc(r.id)}" title="${esc(r.valid === false ? r.error
+    : `${r.scenario_id || "unsaved"} · t=${fmt(r.sim_time)}s · ${r.updated_at}`)}">${esc(r.name || r.id)}${
+    r.valid === false ? " ⚠ invalid" : ` · t=${fmt(r.sim_time)}s`}</option>`).join("") : `<option value="">no saved runs</option>`;
+  if (runs.some((r) => r.id === rkeep)) rsel.value = rkeep;
   $("#scenario-name").innerHTML = `<b>${esc(currentScenario.name || "Untitled")}</b> <span class="muted">${
     currentScenario.id ? esc(currentScenario.id) + ".json" : "unsaved"}</span>`;
   $("#scenario-name").title = currentScenario.description || "Current scenario";
@@ -920,6 +933,36 @@ $("#btn-load-scenario").onclick = () => act(async () => {
   eventBuffer = []; lastEventSeq = 0; select(null); needsFit = true;
   await refreshScenarioInfo();
 }, "Scenario loaded");
+$("#btn-delete-scenario").onclick = () => {
+  const id = $("#scenario-select").value;
+  if (!id || !confirm(`Delete scenario file '${id}.json'? The plant currently loaded is not affected.`)) return;
+  const runs = confirm("Also delete the saved runs of this scenario?");
+  act(async () => { await api("DELETE", `/api/scenarios/${encodeURIComponent(id)}?delete_runs=${runs}`); await refreshScenarioInfo(); },
+    `Deleted ${id}.json`);
+};
+$("#btn-run-save").onclick = () => openFormDialog({
+  title: "Save run", submitLabel: "Save",
+  subtitle: "Saves the full runtime state, the scenario definition and the metrics to persistent storage.",
+  fields: [{ key: "name", label: "Name", type: "text", placeholder: "optional" },
+    { key: "id", label: "Run id", type: "text", placeholder: "auto: <scenario>-<timestamp>", help: "letters, digits, - and _" },
+    { key: "overwrite", label: "", type: "bool", checkLabel: "overwrite an existing run with this id" }],
+  value: { name: "", id: "", overwrite: false }, ctx: {},
+  onSubmit: async (v) => {
+    const r = await api("POST", "/api/runs", { name: v.name || undefined, id: v.id || undefined, overwrite: !!v.overwrite });
+    await refreshScenarioInfo(); toast(`Run saved as '${r.id}'`, true);
+  },
+});
+$("#btn-run-restore").onclick = () => {
+  const id = $("#run-select").value; if (!id) return toast("No saved run selected");
+  act(async () => {
+    await api("POST", `/api/runs/${encodeURIComponent(id)}/restore`);
+    eventBuffer = []; lastEventSeq = 0; select(null); needsFit = true; await refreshScenarioInfo();
+  }, `Run '${id}' restored`);
+};
+$("#btn-run-delete").onclick = () => {
+  const id = $("#run-select").value; if (!id || !confirm(`Delete saved run '${id}'?`)) return;
+  act(async () => { await api("DELETE", `/api/runs/${encodeURIComponent(id)}`); await refreshScenarioInfo(); }, `Run '${id}' deleted`);
+};
 $("#btn-export").onclick = async () => {
   const data = await api("GET", "/api/scenario");
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });

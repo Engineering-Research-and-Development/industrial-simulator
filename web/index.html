@@ -19,6 +19,7 @@
   <span class="group">
     <select id="scenario-select" title="Scenario files"></select>
     <button id="btn-load-scenario">Load</button>
+    <button id="btn-delete-scenario" title="Delete the selected scenario file (asks for confirmation)">Delete</button>
     <button id="btn-export">Export JSON</button>
     <label class="file-btn">Import JSON<input type="file" id="file-import" accept=".json" hidden></label>
     <a class="file-btn" href="/docs" target="_blank" rel="noopener" title="Interactive REST API documentation (OpenAPI)">API docs</a>
@@ -43,6 +44,12 @@
     <input id="ckpt-name" value="checkpoint1" size="10" title="Checkpoint name">
     <button id="btn-ckpt-save">Save ckpt</button>
     <button id="btn-ckpt-restore">Restore ckpt</button>
+  </span>
+  <span class="group">
+    <select id="run-select" title="Saved runs (full state, scenario and metrics, kept in persistent storage)"></select>
+    <button id="btn-run-save" title="Save the current run to persistent storage">Save run</button>
+    <button id="btn-run-restore" title="Restore the selected run">Restore run</button>
+    <button id="btn-run-delete" title="Delete the selected run">Delete run</button>
   </span>
   <span id="clock" class="clock">idle · t=0.0s</span>
 </header>
@@ -165,7 +172,7 @@
   </div>
 </div>
 <script src="/static/forms.js?v=10"></script>
-<script src="/static/app.js?v=10"></script>
+<script src="/static/app.js?v=11"></script>
 <script src="/static/industrial.js?v=10"></script>
 </body>
 </html>
