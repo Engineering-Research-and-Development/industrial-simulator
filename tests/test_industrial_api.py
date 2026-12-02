@@ -158,7 +158,7 @@ def test_dataset_endpoints(client):
     rows = list(csv.DictReader(io.StringIO(r.text)))
     assert rows and "attr_purity" in rows[0]
     man = c.get(f"/api/datasets/sessions/{sid}/manifest").json()
-    assert set(man["datasets"]) == {"sensor", "cycle", "product", "machine"}
+    assert set(man["datasets"]) == {"sensor", "cycle", "machine", "product", "product_history", "product_attribute"}
     r = c.get(f"/api/datasets/sessions/{sid}/bundle?datasets=cycle,product&format=jsonl")
     with zipfile.ZipFile(io.BytesIO(r.content)) as z:
         assert sorted(z.namelist()) == [f"{sid}_cycle.jsonl", f"{sid}_product.jsonl", "manifest.json"]

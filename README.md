@@ -86,7 +86,7 @@ docker run -p 8000:8000 -v sim-data:/data industrial-sim
 | Ports | Transformers show one input/output port per recipe slot, labelled with quantity and product type (e.g. `10× Iron billet`). Sinks have a single input |
 | Pan / zoom / fit | Drag the background / mouse wheel / double-click the background |
 | Inspect | Click an asset. The inspector is a stack of sections (overview and commands, configuration, industrial profile, statistics, operational history, config changes, received products for sinks, API). Each section has a header with a summary and action buttons and can be collapsed. Basic settings are edited inline (**Apply changes** sends only the changed fields as a versioned change). Advanced groups such as buffers, quality curves and **attribute mappings** appear as one-line summaries with an **Edit…** button that opens a modal, and **{ } JSON…** opens the raw configuration. During a run the sections update in place, so the layout does not jump and inputs being edited are kept |
-| Products / DPP | **Products** tab → search → click a product to see its passport (identity, provenance, lineage tree, history: inherited entries from the same batch or cycle are merged into one step with a product count, and attributes are shown as chips) |
+| Products / DPP | **Products** tab → search → click a product to see its passport: identity, **product attributes** (catalogue name, value, unit and origin; expand one to see which source populated it, whether it was copied/calculated/aggregated/inherited and when it was evaluated), chronological **product history** (inherited entries from the same batch or cycle are merged into one step; machine context such as readings is collapsed separately) and the **product lineage** tree of input products |
 | Data catalogue | **Data** tab: the single source of truth for product attributes, machine parameters, sensor measurements and composite measurements (id, name, data type, unit, range, allowed values, description). Create, edit, deprecate or delete definitions; **Used ×N** lists where each one is referenced. Definitions in use cannot be deleted or change type or unit. Every other form selects definitions from these lists instead of typing names. Loading a v1 scenario shows a migration report |
 | Catalog | Cards for product types, recipes and production orders with **+ New**, **Edit** and **Delete**. Product types reference catalogue attributes. Recipes are built visually: input/output rows (type, quantity, by-product), processing time, defect policy, machine parameters |
 | Integration | Choose an adapter and fill in its connection fields (host/port/QoS, bootstrap servers, service URL), topic prefix and event categories; inspect published messages (in-memory adapter). Below it, **External data ingestion** configures the MQTT subscriber, shows ingestion counters and recent/rejected messages, and sends test envelopes over REST |
@@ -201,10 +201,14 @@ curl -X POST localhost:8000/api/ingestion/events -H "Content-Type: application/j
   flag, default and narrower range). Recipe outputs and producers fill them through **attribute mappings** from constants,
   parameters, measurements (cycle aggregations), features, input products (aggregations),
   expressions, the production order, the cycle and conditions. Every value records its provenance
-  in the DPP.
-* **Datasets**: a continuous collector and named collection sessions build `sensor`, `cycle`, `product`
-  and `machine` datasets. These join on `asset_id`, `cycle_id`, `product_id` and `production_order_ids`,
-  and export as CSV or JSONL, individually or as a ZIP bundle with a manifest.
+  in the DPP, which explains for each attribute its source, whether it was copied, calculated,
+  aggregated or inherited, and when the mapping was evaluated. Mapping editors show the same
+  explanation per mapping.
+* **Datasets**: a continuous collector and named collection sessions build separate **product**
+  datasets (`product`, `product_history`, `product_attribute`) and **machine** datasets (`sensor`,
+  `cycle`, `machine`). Product datasets carry no machine measurements; the two groups join on
+  `product_id`, `asset_id`, `cycle_id` and `production_order_id`. They export as CSV or JSONL,
+  individually or as a ZIP bundle with a manifest (catalogue column metadata, relationships, conventions).
 
 ## Tests
 

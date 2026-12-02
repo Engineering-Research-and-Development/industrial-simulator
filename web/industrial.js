@@ -545,16 +545,20 @@ function bindIngestion() {
 }
 
 // ------------------------------------------------------------------ datasets tab
+const DS_DEFAULT = ["sensor", "cycle", "machine", "product", "product_history", "product_attribute"];
+const DS_OPTIONS = () => (dsCache?.datasets || DS_DEFAULT).map((d) => [d, `${d} (${dsCache?.scopes?.[d] || (d.startsWith("product") ? "product" : "machine")})`]);
 const DS_FIELDS = (ctx, assets) => [
   { key: "name", label: "Name", type: "text" },
   { key: "experiment", label: "Experiment", type: "text", placeholder: "optional label" },
   { key: "description", label: "Description", type: "text", multiline: true },
-  { key: "datasets", label: "Datasets", type: "multi", options: ["sensor", "cycle", "product", "machine"] },
+  { key: "datasets", label: "Datasets", type: "multi", options: DS_OPTIONS(),
+    help: "Product datasets (product, product_history, product_attribute) carry no machine measurements; machine datasets (sensor, cycle, machine) carry no product attributes. Join them on product_id, asset_id, cycle_id and production_order_id." },
   { key: "assets", label: "Assets", type: "multi", options: assets, help: "none selected = all assets" },
   { key: "measurements", label: "Measurements", type: "defMulti", which: ["sensor", "composite"], help: "Data catalogue measurements · none selected = all" },
   { key: "include_composites", label: "Composites", type: "bool", checkLabel: "include composite values" },
   { key: "product_types", label: "Product types", type: "multi", options: ctx.types.map((t) => [t.id, t.name]), help: "none selected = all" },
   { key: "attributes", label: "Attributes", type: "defMulti", which: ["attribute"], help: "Data catalogue product attributes · none selected = all" },
+  { key: "include_inherited_history", label: "Product history", type: "bool", checkLabel: "include inherited (input product) history entries" },
   { key: "aggregations", label: "Cycle aggregations", type: "multi", options: ["avg", "min", "max", "initial", "final", "count"] },
   { row: "Sensor sampling", fields: [{ key: "sampling_mode", type: "select", options: [["event", "every observation"], ["periodic", "periodic snapshot"], ["both", "both"]] },
     { key: "sampling_interval", type: "number", min: 0.001, step: "any", suffix: "s" }] },
@@ -580,14 +584,15 @@ WIDGETS.csv = (f, v) => {
 function dsFormValue(s) {
   const c = s?.config || {};
   return { name: s?.name || "Collection session", experiment: s?.experiment || "", description: s?.description || "",
-    datasets: c.datasets || ["sensor", "cycle", "product", "machine"], assets: c.assets || [], measurements: c.measurements || [],
-    include_composites: c.include_composites ?? true, product_types: c.product_types || [], attributes: c.attributes || [],
+    datasets: c.datasets || dsCache?.datasets || DS_DEFAULT, assets: c.assets || [], measurements: c.measurements || [],
+    include_composites: c.include_composites ?? true, include_inherited_history: c.include_inherited_history ?? false, product_types: c.product_types || [], attributes: c.attributes || [],
     aggregations: c.aggregations || ["avg", "min", "max"], sampling_mode: c.sampling?.mode || "event", sampling_interval: c.sampling?.interval_s ?? 1,
     start_type: c.start?.type || "manual", start_at: c.start?.at_s ?? null, end_type: c.end?.type || "manual", end_value: c.end?.value ?? null,
     missing_policy: c.missing?.policy || "empty", fill_value: showValue(c.missing?.fill_value ?? ""), format: c.format || "csv", autostart: !s };
 }
 function dsConfigFrom(v) {
   return { datasets: v.datasets, assets: v.assets, measurements: v.measurements, include_composites: v.include_composites,
+    include_inherited_history: v.include_inherited_history,
     product_types: v.product_types, attributes: v.attributes, aggregations: v.aggregations,
     sampling: { mode: v.sampling_mode, interval_s: v.sampling_interval || 1 },
     start: { type: v.start_type, at_s: v.start_type === "at_time" ? v.start_at : null },
@@ -640,10 +645,15 @@ async function renderDatasets() {
 async function previewDataset(sid, dataset) {
   try {
     const pv = await api("GET", `/api/datasets/sessions/${enc(sid)}/preview/${dataset}?limit=100`);
-    const head = pv.columns.map((c) => `<th title="${esc(pv.units[c] || "")}">${esc(c)}${pv.units[c] ? `<div class="muted">${esc(pv.units[c])}</div>` : ""}</th>`).join("");
+    const cm = pv.column_metadata || {};
+    const tip = (c) => { const m = cm[c] || {};
+      return [m.catalogue ? `${m.catalogue.name} [${m.catalogue.kind}: ${m.catalogue.id}]` : "", m.aggregation ? `aggregation: ${m.aggregation}` : "",
+        m.role || "", m.description || "", m.unit ? `unit: ${m.unit}` : "", m.time ? `time: ${m.time}` : ""].filter(Boolean).join("\n"); };
+    const head = pv.columns.map((c) => `<th title="${esc(tip(c))}">${esc(c)}${pv.units[c] ? `<div class="muted">${esc(pv.units[c])}</div>` : ""}</th>`).join("");
     const body = pv.rows.map((r) => `<tr>${pv.columns.map((c) => `<td>${esc(num(r[c], 4))}</td>`).join("")}</tr>`).join("");
-    $("#modal-content").innerHTML = `<div class="dialog wide"><h3>${esc(sid)} · ${esc(dataset)} dataset</h3>
-      <p class="hint">${pv.total_rows} rows in total; showing the last ${pv.rows.length}.</p>
+    $("#modal-content").innerHTML = `<div class="dialog wide"><h3>${esc(sid)} · ${esc(dataset)} dataset <span class="badge idle">${esc(pv.scope || "")} dataset</span></h3>
+      ${pv.description ? `<p>${esc(pv.description)}</p>` : ""}
+      <p class="hint">${pv.total_rows} rows in total; showing the last ${pv.rows.length}. Hover a column header for its catalogue definition, unit and meaning.</p>
       <div class="table-scroll"><table class="hist data">${head ? `<tr>${head}</tr>` : ""}${body}</table></div>
       <div class="row end"><a class="btnlink" href="/api/datasets/sessions/${enc(sid)}/export/${dataset}" download>⬇ Export</a>
       <button onclick="closeModal()">Close</button></div></div>`;
