@@ -44,7 +44,7 @@ const WIDGETS = {
   },
   text(f, v) {
     const i = h(f.multiline ? "textarea" : "input", { value: v ?? "", placeholder: f.placeholder, rows: f.multiline ? 2 : undefined,
-      readonly: f.readonly, class: f.multiline ? "plain" : undefined });
+      readonly: f.readonly, list: f.list, class: f.multiline ? "plain" : undefined });
     return { el: i, input: i, get: () => i.value.trim() };
   },
   select(f, v, ctx) {
@@ -99,7 +99,9 @@ const WIDGETS = {
   },
   conditions(f, v, ctx) {
     ensureDatalist("dl-attrs", [["is_defective", "defective flag"], ["product_type_id", "product type"],
-      ["quality_score", "0..1"], ["lot_number", "lot"], ["attributes.", "product attribute…"], ["measurements.", "measurement…"]]);
+      ["quality_score", "0..1"], ["lot_number", "lot"], ["attributes.", "product attribute…"], ["measurements.", "measurement…"],
+      ...catDefs(ctx, "attribute").map((d) => [`attributes.${d.id}`, defLabel(d)]),
+      ...[...catDefs(ctx, "sensor"), ...catDefs(ctx, "composite")].map((d) => [`measurements.${d.id}`, defLabel(d)])]);
     ensureDatalist("dl-types", ctx.types.map((t) => [t.id, t.name]));
     ensureDatalist("dl-bool", [["true"], ["false"]]);
     return rowsWidget(v || [], (c = { attribute: "is_defective", operator: "eq", value: false, branch: "A" }) => {
@@ -150,44 +152,15 @@ const WIDGETS = {
         } };
     }, { min: 1, max: f.max, addLabel: f.addLabel, minRows: 1 });
   },
-  // product attribute definitions of a product type
-  attrDefs(f, v) {
-    return rowsWidget(v || [], (a = { name: "", type: "number" }) => {
-      const name = h("input", { value: a.name || "", placeholder: "name", class: "k" });
-      const type = h("select", { class: "op" }, ["number", "integer", "boolean", "string", "enum", "json"].map((x) => h("option", { value: x }, x)));
-      type.value = a.type || "number";
-      const unit = h("input", { value: a.unit || "", placeholder: "unit", class: "num" });
-      const def = h("input", { value: showValue(a.default), placeholder: "default", class: "num" });
-      const min = h("input", { value: a.min ?? "", placeholder: "min", class: "num", type: "number", step: "any" });
-      const max = h("input", { value: a.max ?? "", placeholder: "max", class: "num", type: "number", step: "any" });
-      const allowed = h("input", { value: (a.allowed || []).join(", "), placeholder: "allowed: a, b", class: "val" });
-      const req = h("input", { type: "checkbox", checked: !!a.required });
-      const sync = () => {
-        const numeric = ["number", "integer"].includes(type.value);
-        min.style.display = max.style.display = numeric ? "" : "none";
-        allowed.style.display = ["enum", "string"].includes(type.value) ? "" : "none";
-      };
-      type.addEventListener("change", sync); sync();
-      return { cells: [name, type, unit, def, min, max, allowed, h("label", { class: "check", title: "required" }, req, "req")], get: () => {
-        const out = { ...a, name: name.value.trim(), type: type.value, unit: unit.value.trim() };
-        const d = def.value.trim();
-        out.default = d === "" ? null : type.value === "string" || type.value === "enum" ? d : smartParse(d);
-        out.min = min.value === "" ? null : Number(min.value);
-        out.max = max.value === "" ? null : Number(max.value);
-        const al = allowed.value.split(",").map((s) => s.trim()).filter(Boolean);
-        out.allowed = al.length ? al : null;
-        out.required = req.checked;
-        return out;
-      } };
-    }, { addLabel: "+ Add attribute", empty: "no attribute definitions (free-form attributes)" });
-  },
   // attribute mappings of a producer or a recipe output
   mappings(f, v, ctx) {
-    const attrNames = [...new Set((ctx.types || []).flatMap((t) => (t.attributes || []).map((a) => a.name)))];
-    ensureDatalist("dl-attr-names", attrNames.map((n) => [n]));
+    // mapped attributes must be declared on the product type (catalogue references)
+    const declared = (tid) => (ctx.types || []).filter((t) => !tid || t.id === tid).flatMap((t) => (t.attributes || []).map((a) => a.attribute));
     ensureDatalist("dl-cycle-fields", MAPPING_CYCLE_FIELDS.map((n) => [n]));
+    catalogueDatalists(ctx);
     return rowsWidget(v || [], (m = { attribute: "", source: "constant", value: "" }) => {
-      const attr = h("input", { value: m.attribute || "", list: "dl-attr-names", placeholder: "attribute", class: "k" });
+      const allowed = new Set(declared(f.typeOf?.()));
+      const attr = defSelect(ctx, "attribute", m.attribute, { filter: (d) => allowed.has(d.id), placeholder: "— attribute —" });
       const src = h("select", { class: "op" }, Object.keys(MAPPING_SOURCES).map((x) => h("option", { value: x }, x)));
       src.value = m.source || "constant";
       const ref = h("input", { class: "val" });
@@ -201,7 +174,7 @@ const WIDGETS = {
       const sync = () => {
         const s = MAPPING_SOURCES[src.value];
         ref.placeholder = s.placeholder;
-        ref.setAttribute("list", src.value === "cycle" ? "dl-cycle-fields" : "");
+        ref.setAttribute("list", MAPPING_REF_LISTS[src.value] || "");
         agg.replaceChildren(...(s.aggs || []).map((x) => h("option", { value: x }, x)));
         agg.style.display = s.aggs ? "" : "none";
         if (s.aggs) agg.value = s.aggs.includes(m.aggregation) ? m.aggregation : s.aggs[0];
@@ -234,15 +207,16 @@ const WIDGETS = {
 const OPERATOR_LABELS = { eq: "=", ne: "≠", lt: "<", le: "≤", gt: ">", ge: "≥", in: "in", not_in: "not in", exists: "exists" };
 const MAPPING_SOURCES = {
   constant: { placeholder: "value" },
-  parameter: { placeholder: "parameter name" },
+  parameter: { placeholder: "machine parameter id" },
   measurement: { placeholder: "sensor / composite id", aggs: ["final", "initial", "avg", "min", "max", "latest", "count", "range"] },
   feature: { placeholder: "feature (speed_pct, processing_time_s…)" },
-  input: { placeholder: "input attribute", aggs: ["first", "last", "avg", "min", "max", "sum", "count", "any", "all", "concat", "unique", "majority"] },
+  input: { placeholder: "input product attribute id", aggs: ["first", "last", "avg", "min", "max", "sum", "count", "any", "all", "concat", "unique", "majority"] },
   expression: { placeholder: "e.g. sensor.temp * 1.8 + 32" },
   order: { placeholder: "order attribute" },
   cycle: { placeholder: "cycle field (lot_number…)" },
   condition: { placeholder: "condition id (true while active)" },
 };
+const MAPPING_REF_LISTS = { cycle: "dl-cycle-fields", parameter: "dl-cat-params", measurement: "dl-cat-meas", input: "dl-cat-attrs" };
 const MAPPING_CYCLE_FIELDS = ["cycle_id", "lot_number", "started_at", "ended_at", "duration_s", "asset_id", "asset_name",
   "recipe_id", "source", "external_cycle_id"];
 
@@ -274,7 +248,7 @@ function rowsWidget(items, makeRow, { max = Infinity, min = 0, addLabel = "+ Add
 
 // fields: [{key, label, type, help, showIf(values)} | {section, collapsed, fields} | {row: label, fields}]
 const SECTION_OPEN = {};   // remembers expanded sections across inspector re-renders
-const STACKED_TYPES = new Set(["object", "conditions", "kv", "recipeItems", "speedPoints", "typeSet", "attrDefs", "mappings"]);
+const STACKED_TYPES = new Set(["object", "conditions", "kv", "recipeItems", "speedPoints", "typeSet", "mappings"]);
 function buildForm(fields, value, ctx, preview) {
   const el = h("div", { class: "form" });
   const getters = [];
@@ -322,8 +296,9 @@ function buildForm(fields, value, ctx, preview) {
 
 // ------------------------------------------------------------------ catalog context & helpers
 async function loadCtx() {
-  const [types, recipes, orders] = await Promise.all([api("GET", "/api/product-types"), api("GET", "/api/recipes"), api("GET", "/api/orders")]);
-  return { types, recipes, orders };
+  const [types, recipes, orders, catalogue] = await Promise.all([api("GET", "/api/product-types"), api("GET", "/api/recipes"),
+    api("GET", "/api/orders"), api("GET", "/api/catalogue")]);
+  return { types, recipes, orders, catalogue };
 }
 function typeLabel(ctx, id) { const t = ctx.types.find((x) => x.id === id); return t ? (t.name && t.name !== id ? `${t.name} (${id})` : id) : id; }
 const typeName = (ctx, id) => ctx.types.find((x) => x.id === id)?.name || id;
@@ -362,7 +337,8 @@ const ASSET_SCHEMAS = {
       { key: "interval_unit", type: "select", options: [["seconds", "seconds"], ["minutes", "minutes"], ["hours", "hours"]] }] },
     { key: "defect_probability", label: "Defect rate", type: "percent" },
     { key: "production_order_id", label: "Production order", type: "select", options: (c) => c.orders.map((o) => [o.id, o.name === o.id ? o.id : `${o.name} (${o.id})`]) },
-    { key: "attributes", label: "Product attributes", type: "kv", help: "Stamped on every product (usable by splitter rules and sink criteria)" },
+    { key: "attributes", label: "Product attributes", type: "attrValues", empty: "none",
+      help: "Values stamped on every product. Only attributes declared on the product type (defined in the Data tab) can be set" },
     { section: "Attribute mappings", collapsed: true, fields: [
       { key: "attribute_mappings", label: "", type: "mappings", help: "Computed per batch from parameters, sensors, features, cycle metadata or expressions; provenance is recorded on each product" }] },
     { section: "Advanced", collapsed: true, fields: [
@@ -398,7 +374,7 @@ const ASSET_SCHEMAS = {
     { key: "percentage_a", label: "Share to A", type: "slider", min: 0, max: 100, step: 1, suffix: "%", showIf: (v) => v.mode === "percentage",
       help: "The remaining share goes to output B" },
     { key: "rules", label: "Rules", type: "conditions", branch: true, showIf: (v) => v.mode === "conditional", addLabel: "+ Add rule",
-      empty: "no rules yet", help: "First matching rule wins. Attribute: is_defective, product_type_id, quality_score, lot_number, attributes.<name>, measurements.<name>" },
+      empty: "no rules yet", help: "First matching rule wins. Attribute: is_defective, product_type_id, quality_score, lot_number, attributes.<id>, measurements.<id> (ids from the Data tab)" },
     { key: "fallback_branch", label: "Otherwise", type: "select", options: [["A", "→ A"], ["B", "→ B"]], showIf: (v) => v.mode === "conditional" },
     { section: "Advanced", collapsed: true, fields: [
       { key: "buffer_capacity", label: "Buffer", type: "number", int: true, min: 1, suffix: "products" }, STATE_FIELD] },
@@ -447,7 +423,8 @@ const CATALOG = {
     { key: "name", label: "Name", type: "text", placeholder: "e.g. Steel plate" },
     { key: "id", label: "ID", type: "text", readonly: editing, placeholder: "auto from name", help: editing ? "IDs are immutable" : "Letters, digits, - and _" },
     { key: "description", label: "Description", type: "text", multiline: true },
-    { key: "attributes", label: "Attribute definitions", type: "attrDefs", help: "Typed attributes (unit, default, range) that producer and recipe mappings fill in" },
+    { key: "attributes", label: "Attributes", type: "attrUsages",
+      help: "Product attributes referenced from the data catalogue (Data tab). Type and unit come from the catalogue; default, range and allowed values may only narrow it" },
     { key: "metadata", label: "Metadata", type: "kv" }] },
   recipe: { title: "recipe", path: "/api/recipes", fields: (editing) => [
     { key: "name", label: "Name", type: "text", placeholder: "e.g. Smelt iron" },
@@ -459,7 +436,7 @@ const CATALOG = {
     { key: "defect_policy", label: "Defects", type: "select", options: [["any_defective_input", "Cascade: defective if any input is defective"],
       ["independent", "Machine quality only (ignore input defects)"]] },
     { key: "description", label: "Description", type: "text", multiline: true },
-    { key: "parameters", label: "Parameters", type: "kv", addLabel: "+ Add parameter" }] },
+    { key: "parameters", label: "Parameters", type: "paramValues", empty: "none", help: "Machine parameters from the data catalogue (Data tab)" }] },
   order: { title: "production order", path: "/api/orders", fields: (editing) => [
     { key: "name", label: "Name", type: "text" },
     { key: "id", label: "ID", type: "text", readonly: editing, placeholder: "auto from name", help: editing ? "IDs are immutable" : null },

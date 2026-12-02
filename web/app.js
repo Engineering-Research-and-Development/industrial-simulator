@@ -783,11 +783,16 @@ function catalogCard(title, sub, body, kind, item, canDelete = true) {
     ${canDelete ? `<button class="small del" data-del="${kind}" data-id="${esc(item.id)}">Delete</button>` : ""}</span></div>${body}</div>`;
 }
 const chips = (obj) => Object.entries(obj || {}).map(([k, v]) => `<span class="chip">${esc(k)}: ${esc(showValue(v))}</span>`).join(" ");
+// product attributes referenced from the data catalogue (name/unit resolved from the catalogue)
+const attrRefChips = (ctx, refs) => (refs || []).length ? `<div>${refs.map((u) => {
+  const d = catFind(ctx, "attribute", u.attribute);
+  return `<span class="chip" title="${esc(d ? defInfo(d) : "not in catalogue")}">${esc(d?.name || u.attribute)}${d?.unit ? ` [${esc(d.unit)}]` : ""}${u.required ? " *" : ""}</span>`;
+}).join(" ")}</div>` : "";
 let catalogCache = null;
 async function renderCatalog() {
   const ctx = catalogCache = await loadCtx();
   $("#types-list").innerHTML = ctx.types.map((t) => catalogCard(t.name, t.id,
-    `${t.description ? `<div>${esc(t.description)}</div>` : ""}${chips(t.metadata)}`, "type", t)).join("") || '<p class="hint">No product types yet.</p>';
+    `${t.description ? `<div>${esc(t.description)}</div>` : ""}${attrRefChips(ctx, t.attributes)}${chips(t.metadata)}`, "type", t)).join("") || '<p class="hint">No product types yet.</p>';
   $("#recipes-list").innerHTML = ctx.recipes.map((r) => catalogCard(r.name, r.id,
     `<div class="flow"><span>${esc(itemsText(ctx, r.inputs))}</span><span class="arrow">→</span><span>${esc(itemsText(ctx, r.outputs))}</span></div>
      <div class="muted">${r.processing_time_s} s · ${r.defect_policy === "any_defective_input" ? "inherits input defects" : "machine quality"}</div>
@@ -929,9 +934,9 @@ $("#btn-rename").onclick = () => {
   });
 };
 $("#btn-load-scenario").onclick = () => act(async () => {
-  await api("POST", `/api/scenarios/${encodeURIComponent($("#scenario-select").value)}/load`);
+  const r = await api("POST", `/api/scenarios/${encodeURIComponent($("#scenario-select").value)}/load`);
   eventBuffer = []; lastEventSeq = 0; select(null); needsFit = true;
-  await refreshScenarioInfo();
+  await refreshScenarioInfo(); renderDataCatalogue(); showMigrationReport(r?.migration);
 }, "Scenario loaded");
 $("#btn-delete-scenario").onclick = () => {
   const id = $("#scenario-select").value;
@@ -971,7 +976,10 @@ $("#btn-export").onclick = async () => {
 $("#file-import").onchange = async (ev) => {
   const f = ev.target.files[0]; if (!f) return;
   let data; try { data = JSON.parse(await f.text()); } catch (e) { return toast("Invalid JSON file"); }
-  act(async () => { await api("POST", "/api/scenario", data); eventBuffer = []; lastEventSeq = 0; select(null); needsFit = true; await refreshScenarioInfo(); },
+  act(async () => {
+    const r = await api("POST", "/api/scenario", data);
+    eventBuffer = []; lastEventSeq = 0; select(null); needsFit = true; await refreshScenarioInfo(); renderDataCatalogue(); showMigrationReport(r?.migration);
+  },
     "Scenario imported (unsaved: use Save as to keep it)");
   ev.target.value = "";
 };

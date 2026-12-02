@@ -454,11 +454,14 @@ def _product_updated(sim, aid: str, env: dict, rec: dict) -> None:
     pid = st.product_map.get(ref, ref)
     p = sim.get_product(pid)
     attrs = env.get("attributes") or {}
-    pt = sim.product_types.get(p.product_type_id)
-    defs = {a["name"]: a for a in (pt.attributes if pt else [])}
-    clean = {}
-    for k, v in attrs.items():
-        clean[k] = coerce_value(defs[k], v, f"attribute '{k}'") if k in defs else copy.deepcopy(v)
+    if not isinstance(attrs, dict):
+        raise ValidationError("attributes must be an object")
+    defs = sim.catalogue.attribute_defs(sim, p.product_type_id)
+    unknown = sorted(set(attrs) - set(defs))
+    if unknown:
+        raise ValidationError(f"attribute(s) {unknown} are not declared on product type '{p.product_type_id}' "
+                              "(see the data catalogue)")
+    clean = {k: coerce_value(defs[k], v, f"attribute '{k}'") for k, v in attrs.items()}
     if "is_defective" in env and not isinstance(env["is_defective"], bool):
         raise ValidationError("is_defective must be a boolean")
     for k, v in clean.items():

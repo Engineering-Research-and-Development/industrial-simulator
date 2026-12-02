@@ -55,8 +55,10 @@ class Simulation:
         self.listener_errors = 0
         self.default_order_id = DEFAULT_ORDER_ID
         self.orders[DEFAULT_ORDER_ID] = ProductionOrder(DEFAULT_ORDER_ID, "Default production order")
+        from .industrial.catalogue import Catalogue
         from .industrial.datasets import DatasetCollector
         from .industrial.hub import IndustrialHub
+        self.catalogue = Catalogue()
         self.industrial = IndustrialHub(self)
         self.datasets = DatasetCollector(self)
 
@@ -66,11 +68,17 @@ class Simulation:
         state["listeners"] = []
         return state
 
+    def __setstate__(self, state: dict) -> None:
+        if "catalogue" not in state:
+            raise ValueError("checkpoint predates the data catalogue; reload its scenario instead")
+        self.__dict__.update(state)
+
     # ================================================================== registries
     def add_product_type(self, data: dict) -> ProductType:
         pt = ProductType.from_dict(data)
         if pt.id in self.product_types:
             raise ConflictError(f"product type '{pt.id}' already exists")
+        self.catalogue.resolve_attributes(pt.attributes, f"product type '{pt.id}' attributes")
         self.product_types[pt.id] = pt
         return pt
 
@@ -80,6 +88,7 @@ class Simulation:
             raise ValidationError("product type IDs are immutable")
         merged = {**current.to_dict(), **data, "id": type_id}
         pt = ProductType.from_dict(merged)
+        self.catalogue.resolve_attributes(pt.attributes, f"product type '{type_id}' attributes")
         self.check_attribute_mappings(product_types={**self.product_types, type_id: pt})
         self.product_types[type_id] = pt
         self._record_change(f"product-type:{type_id}", current.to_dict(), pt.to_dict(), 0, "immediate (descriptive)")
@@ -105,6 +114,7 @@ class Simulation:
         r = Recipe.from_dict(data, set(self.product_types))
         if r.id in self.recipes:
             raise ConflictError(f"recipe '{r.id}' already exists")
+        r.parameters = self.catalogue.check_recipe_parameters(r.parameters, f"recipe '{r.id}' parameters")
         self.check_recipe_mappings(r)
         self.recipes[r.id] = r
         return r
@@ -114,6 +124,7 @@ class Simulation:
         if "id" in data and data["id"] != recipe_id:
             raise ValidationError("recipe IDs are immutable")
         r = Recipe.from_dict({**current.to_dict(), **data, "id": recipe_id}, set(self.product_types))
+        r.parameters = self.catalogue.check_recipe_parameters(r.parameters, f"recipe '{recipe_id}' parameters")
         self.check_recipe_mappings(r)
         users = [a for a in self.assets.values() if isinstance(a, Transformer) and a.config["recipe_id"] == recipe_id]
         for t in users:
@@ -134,25 +145,30 @@ class Simulation:
             raise ConflictError(f"recipe '{recipe_id}' is used by {', '.join(users)}")
         del self.recipes[recipe_id]
 
-    def check_recipe_mappings(self, recipe: Recipe, product_types: dict | None = None) -> None:
+    def check_mappings(self, mappings: list[dict], attributes: list[dict], field: str) -> None:
+        """Mapping targets must be declared on the product type; refs must exist in the data catalogue."""
         from .industrial.definitions import check_mappings_against_type
+        from .industrial.hub import CONFIG_KEYS
+        check_mappings_against_type(mappings, attributes, field)
+        self.catalogue.check_mappings(mappings, {u["attribute"] for u in attributes}, field,
+                                      config_keys=set().union(*CONFIG_KEYS.values()))
+
+    def check_recipe_mappings(self, recipe: Recipe, product_types: dict | None = None) -> None:
         types = product_types if product_types is not None else self.product_types
         for j, o in enumerate(recipe.outputs):
             if o.attribute_mappings:
-                check_mappings_against_type(o.attribute_mappings, types[o.product_type_id].attributes,
-                                            f"recipe '{recipe.id}' outputs[{j}]")
+                self.check_mappings(o.attribute_mappings, types[o.product_type_id].attributes,
+                                    f"recipe '{recipe.id}' outputs[{j}]")
 
     def check_attribute_mappings(self, *, product_types: dict | None = None) -> None:
         """Re-validate every attribute mapping (recipes and producers) against product type attributes."""
-        from .industrial.definitions import check_mappings_against_type
         types = product_types if product_types is not None else self.product_types
         for r in self.recipes.values():
             self.check_recipe_mappings(r, types)
         for a in self.assets.values():
             if isinstance(a, Producer) and a.config.get("attribute_mappings"):
-                check_mappings_against_type(a.config["attribute_mappings"],
-                                            types[a.config["product_type_id"]].attributes,
-                                            f"producer '{a.id}' attribute_mappings")
+                self.check_mappings(a.config["attribute_mappings"], types[a.config["product_type_id"]].attributes,
+                                    f"producer '{a.id}' attribute_mappings")
 
     def get_recipe(self, recipe_id: str) -> Recipe:
         try:
@@ -207,10 +223,9 @@ class Simulation:
         aid = self._check_new_asset(asset_id, kind, name)
         asset = cls(self, aid, name.strip(), config or {}, position)
         if isinstance(asset, Producer) and asset.config.get("attribute_mappings"):
-            from .industrial.definitions import check_mappings_against_type
-            check_mappings_against_type(asset.config["attribute_mappings"],
-                                        self.product_types[asset.config["product_type_id"]].attributes,
-                                        f"producer '{aid}' attribute_mappings")
+            self.check_mappings(asset.config["attribute_mappings"],
+                                self.product_types[asset.config["product_type_id"]].attributes,
+                                f"producer '{aid}' attribute_mappings")
         self.assets[aid] = asset
         if self.started:
             asset.activate()
@@ -323,10 +338,8 @@ class Simulation:
         new = type(asset).parse_config({**old, **copy.deepcopy(patch)}, self)  # full validation, no mutation
         asset.check_config_change(old, new)
         if isinstance(asset, Producer) and new.get("attribute_mappings"):
-            from .industrial.definitions import check_mappings_against_type
-            check_mappings_against_type(new["attribute_mappings"],
-                                        self.product_types[new["product_type_id"]].attributes,
-                                        f"producer '{asset_id}' attribute_mappings")
+            self.check_mappings(new["attribute_mappings"], self.product_types[new["product_type_id"]].attributes,
+                                f"producer '{asset_id}' attribute_mappings")
         changed = {k for k in new if old.get(k) != new[k]}
         if not changed:
             return {"asset_id": asset_id, "version": asset.config_version, "changes": {}}

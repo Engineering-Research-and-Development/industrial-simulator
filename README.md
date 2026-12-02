@@ -87,7 +87,8 @@ docker run -p 8000:8000 -v sim-data:/data industrial-sim
 | Pan / zoom / fit | Drag the background / mouse wheel / double-click the background |
 | Inspect | Click an asset. The inspector is a stack of sections (overview and commands, configuration, industrial profile, statistics, operational history, config changes, received products for sinks, API). Each section has a header with a summary and action buttons and can be collapsed. Basic settings are edited inline (**Apply changes** sends only the changed fields as a versioned change). Advanced groups such as buffers, quality curves and **attribute mappings** appear as one-line summaries with an **Edit…** button that opens a modal, and **{ } JSON…** opens the raw configuration. During a run the sections update in place, so the layout does not jump and inputs being edited are kept |
 | Products / DPP | **Products** tab → search → click a product to see its passport (identity, provenance, lineage tree, history: inherited entries from the same batch or cycle are merged into one step with a product count, and attributes are shown as chips) |
-| Catalog | Cards for product types, recipes and production orders with **+ New**, **Edit** and **Delete**. Recipes are built visually: input/output rows (type, quantity, by-product), processing time, defect policy, parameters |
+| Data catalogue | **Data** tab: the single source of truth for product attributes, machine parameters, sensor measurements and composite measurements (id, name, data type, unit, range, allowed values, description). Create, edit, deprecate or delete definitions; **Used ×N** lists where each one is referenced. Definitions in use cannot be deleted or change type or unit. Every other form selects definitions from these lists instead of typing names. Loading a v1 scenario shows a migration report |
+| Catalog | Cards for product types, recipes and production orders with **+ New**, **Edit** and **Delete**. Product types reference catalogue attributes. Recipes are built visually: input/output rows (type, quantity, by-product), processing time, defect policy, machine parameters |
 | Integration | Choose an adapter and fill in its connection fields (host/port/QoS, bootstrap servers, service URL), topic prefix and event categories; inspect published messages (in-memory adapter). Below it, **External data ingestion** configures the MQTT subscriber, shows ingestion counters and recent/rejected messages, and sends test envelopes over REST |
 | Industrial profile | Inspector section of every asset: bound asset type (bind, detach, update to the latest version with a preview), live measurements, parameters, sensors, composites, conditions and behaviors with origin badges (*template*, *override*, *local*) and **Override** / **Reset** buttons, local definitions (JSON), an expression tester, a synchronisation summary with **Edit…** (modal) and the last evaluated features |
 | Types | Asset-type cards: create/edit with a form (name, ID, asset class, description, template config, parameters, sensors) or as JSON (**Edit as JSON…**, with expression tester, for composites, conditions and behaviors); every save is a new version. Duplicate, delete, **Deploy** a bound instance, and update outdated instances after a preview. Every asset class has a default type (`default-producer`, `default-transformer`, …) that new assets are bound to automatically |
@@ -139,6 +140,7 @@ When a broker adapter is enabled, the device publishes on `<topic_prefix>.machin
 | Clock | `GET /api/sim`, `POST /api/sim/{start,pause,resume,stop,reset,step,acceleration}` |
 | State | `GET /api/state`, `/api/metrics`, `/api/validation`, `/api/invariants`, `/api/pending` |
 | Catalog | `GET/POST/PUT/DELETE /api/product-types`, `/api/recipes`, `/api/orders` |
+| Data catalogue | `GET /api/catalogue` (all kinds with `usage_count`), `GET/POST /api/catalogue/{kind}`, `GET/PUT/DELETE /api/catalogue/{kind}/{id}`, `GET /api/catalogue/{kind}/{id}/usages`; kinds: `product-attributes`, `machine-parameters`, `sensor-measurements`, `composite-measurements`. 409 when deleting or changing the type/unit of a definition in use |
 | Network | `GET/POST /api/assets`, `POST /api/connections`, `GET/DELETE /api/assets/{id}`, `PATCH /api/assets/{id}/config`, `POST /api/assets/{id}/rename`, `PUT /api/assets/{id}/position`, `POST /api/assets/{id}/commands` |
 | History | `GET /api/assets/{id}/stats`, `/operational-history`, `/products`; `GET /api/config-changes`; `GET /api/events?since_seq=&event_type=&asset_id=` |
 | Traceability | `GET /api/products?…`, `GET /api/products/{id}` (DPP), `GET /api/products/{id}/history`, `GET /api/cycles`, `GET /api/cycles/{id}` |
@@ -191,8 +193,12 @@ curl -X POST localhost:8000/api/ingestion/events -H "Content-Type: application/j
   `product_updated`, `configuration_changed` and `state_changed`. Duplicates (same `event_id`) are ignored,
   and invalid messages are rejected without side effects. MQTT ingestion (`paho-mqtt`) subscribes to
   configurable topics carrying the same envelopes.
-* **Product attributes** are declared on product types (type, unit, range, allowed values, required,
-  default). Recipe outputs and producers fill them through **attribute mappings** from constants,
+* **Data catalogue**: every product attribute, machine parameter, sensor measurement and composite
+  measurement is defined once per scenario in the catalogue; product types, recipes, producers, asset
+  types, mappings, rules and datasets reference these definitions by id. Version 1 scenario files are
+  migrated automatically on load; conflicting inline definitions are reported and the load is refused.
+* **Product attributes** reference catalogue definitions from product types (with optional required
+  flag, default and narrower range). Recipe outputs and producers fill them through **attribute mappings** from constants,
   parameters, measurements (cycle aggregations), features, input products (aggregations),
   expressions, the production order, the cycle and conditions. Every value records its provenance
   in the DPP.

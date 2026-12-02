@@ -198,3 +198,11 @@ table.hist.fixed td { overflow: hidden; text-overflow: ellipsis; white-space: no
 #toolbar .scenario-name { max-width: 260px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dialog:has(.rows .line .op) { width: min(820px, 94vw); }
 .dialog .rows .line .op { flex-basis: 96px; }
+
+/* data catalogue */
+.def-card .card-head { flex-wrap: wrap; }
+.card.deprecated { opacity: 0.6; }
+.def-info { font-size: 11px; white-space: nowrap; }
+.info-body h4 { margin: 10px 0 4px; }.rows .line:has(select.def) { flex-wrap: wrap; }
+.rows .line > select.def { flex: 1 1 170px; min-width: 150px; }
+.dialog:has(select.def) { width: min(820px, 94vw); }

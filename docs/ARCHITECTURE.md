@@ -147,9 +147,10 @@ through listeners (`sim.listeners`, called with `(channel, payload)`) or queries
 
 ## Persistence
 
-* **Scenario JSON** (`format: industrial-sim-scenario/v1`): catalog, assets, configs, positions and
-  connections, plus asset types, instance bindings, sync settings and dataset definitions. It holds no runtime state. On import, everything is validated before replacing the
-  current network.
+* **Scenario JSON** (`format: industrial-sim-scenario/v2`): data catalogue, catalog, assets, configs,
+  positions and connections, plus asset types, instance bindings, sync settings and dataset definitions.
+  It holds no runtime state. On import, everything is validated before replacing the current network.
+  Version 1 files are migrated on load (see [Data catalogue](#data-catalogue)).
 * **Scenario files** live in the scenario directory resolved by `storage.StorageConfig`
   (`SIM_DATA_DIR/scenarios`, `SIM_SCENARIO_DIR`, or `scenarios/` in local development;
   `SimulationService(storage=…, scenario_id=…)`). Built-in scenarios are seeded into a separate
@@ -191,6 +192,51 @@ about 7 KB per product including full history. See the README for the benchmark 
 The industrial layer lives in `simulator/industrial/`. `IndustrialHub` is owned by the `Simulation`
 (`sim.industrial`), so its state is pickled with checkpoints and reset with the simulation. Assets
 without an industrial profile never reach this code, so their behaviour and determinism are unchanged.
+
+### Data catalogue
+
+`simulator/industrial/catalogue.py` holds the single authoritative definition of every data item of a
+scenario. The catalogue is per scenario, stored in the top-level `catalogue` object of the scenario file
+and owned by the hub (`sim.industrial.catalogue`). It has four distinct kinds that are never merged into
+one generic entity:
+
+| Kind (API path) | Describes | Specific fields | Referenced by |
+|---|---|---|---|
+| Product attributes (`product-attributes`) | Properties of a product | `default` | product types, producer static attributes, attribute mappings, rules (`attributes.<id>`), datasets |
+| Machine parameters (`machine-parameters`) | Configuration / operating settings | `default`, `effective` (`next_cycle` \| `immediate`) | asset profiles, recipe `parameters`, `param.<id>`, mappings with source `parameter` |
+| Sensor measurements (`sensor-measurements`) | Values observed by sensors | `quantity` | asset profile sensors, `sensor.<id>`, ingestion keys, datasets |
+| Composite measurements (`composite-measurements`) | Values derived by calculation | `quantity` | asset profile composites, `composite.<id>` |
+
+* Every definition shares the same metadata and validation: a stable, immutable `id`, `name`,
+  `description`, `data_type`, `unit` (numeric types only, checked against the unit registry),
+  `constraints` (`min`, `max`, `allowed`; `enum` requires `allowed`), `status` (`active` or
+  `deprecated`), `version` and `updated_at`. Measurements accept only `number`, `integer` and
+  `boolean`, and their `quantity` is derived from the unit dimension. Sensor and composite ids share one
+  measurement namespace, because both are read as `measurements.<id>`.
+* **Usages reference definitions.** Product types list `{attribute, required, default, min, max,
+  allowed}`, asset profiles list `{parameter, default, overridable, min, max, allowed}`, sensors
+  `{measurement, model, noise_std, …}` and composites `{measurement, expression, missing, default}`.
+  The formula of a composite belongs to the usage, so two asset types can compute the same measurement
+  differently. Usages must not repeat catalogue fields (`name`, `type`, `unit`, …). Their constraints and
+  defaults may only *narrow* the catalogue ones. Recipe parameters must be machine parameters, producer
+  attributes and mapping targets must be declared on the product type, and mapping references must exist
+  in the catalogue.
+* The hub resolves usages against the catalogue (`resolve_*`), so the engine, conditions, DPP and
+  datasets see name, type and unit from one place. `describe` keeps the resolved view for the UI.
+* **Change rules.** Every update bumps `version`. While a definition is in use (`find_usages` scans
+  product types, recipes, producers, asset types, bindings, overrides, mappings, rules and dataset
+  sessions), its `data_type`, `unit` and `quantity` cannot change, it cannot be deleted (409), and a
+  constraint change that would invalidate a usage is rolled back. To retire a definition, set it to
+  `deprecated`: it keeps working but pickers hide it.
+* **Migration** (`simulator/migrations.py`). Version 1 files defined items inline wherever they were
+  used. When such a file is loaded or imported, `migrate_scenario` collects every inline definition,
+  merges compatible ones (the catalogue gets the widest range; narrower ranges and defaults stay on the
+  usage), infers definitions for names used without a declaration (reported as warnings), and rewrites
+  usages to references. Conflicting definitions (a different type, unit, enum values or effectiveness,
+  or a sensor and a composite sharing an id) abort the load with a 422 that lists every conflict and its
+  paths; nothing is loaded. The load and import responses include a `migration` report (`created`,
+  `warnings`, `conflicts`). The file on disk changes only when the scenario is saved. Built-in
+  scenarios are stored as v2 with the same ids the migration produces.
 
 ### Asset types and instances
 
@@ -238,7 +284,8 @@ without an industrial profile never reach this code, so their behaviour and dete
 
 ### Product attributes
 
-* Product types declare typed attributes (type, unit, min/max, allowed values, required, default).
+* Product types reference catalogue attributes and may narrow them (required, default, range, allowed
+  values). Production-order attributes stay free-form.
 * Recipe outputs and producers fill them through **attribute mappings**. The sources are `constant`,
   `parameter`, `measurement` (a cycle aggregation), `feature`, `input` (an aggregation over consumed
   products), `expression`, `order`, `cycle` and `condition`. A mapping can carry `when`, `scale`,
@@ -291,7 +338,12 @@ without an industrial profile never reach this code, so their behaviour and dete
 
 ## Web editor
 
-The UI is plain JavaScript without a build step (`forms.js`, then `app.js`, then `industrial.js`).
+The UI is plain JavaScript without a build step (`forms.js`, then `app.js`, then `industrial.js`, then
+`catalogue.js`). `catalogue.js` holds the **Data** tab (catalogue browser and definition editor with
+usage list, deprecation and the in-use field lock), the definition pickers used by every configuration
+form (`defSelect`, `attrUsages`, `paramUsages`, `paramValues`, `attrValues`, `defMulti`) and the
+migration report dialog. Pickers list only catalogue definitions, so forms cannot introduce new names;
+deprecated definitions are hidden unless already selected.
 The asset inspector is a registry of **sections**, so new kinds of information can be added without
 touching the existing code:
 

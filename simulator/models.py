@@ -52,7 +52,7 @@ class ProductType:
     name: str
     description: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
-    attributes: list[dict[str, Any]] = field(default_factory=list)   # product attribute definitions
+    attributes: list[dict[str, Any]] = field(default_factory=list)   # usages of catalogue product attributes
 
     @classmethod
     def from_dict(cls, d: dict) -> "ProductType":

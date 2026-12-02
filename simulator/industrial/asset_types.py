@@ -123,7 +123,9 @@ class AssetBinding:
 
 
 def effective_profile(binding: AssetBinding) -> tuple[dict, list[str]]:
-    """Merge template, overrides and local items. Returns (profile, problems).
+    """Merge template, overrides and local items (catalogue usages). Returns (profile, problems).
+
+    The result still holds usages; :meth:`Catalogue.resolve_profile` enriches it with definitions.
 
     Problems list overrides that no longer apply (e.g. the template item was removed); they are
     reported by the sync diff and dropped when synchronising.
@@ -146,7 +148,7 @@ def effective_profile(binding: AssetBinding) -> tuple[dict, list[str]]:
             if it[key] in tpl_keys:
                 raise ValidationError(f"local {s[:-1]} '{it[key]}' clashes with a template item; use an override")
             out[s].append(copy.deepcopy(it))
-    params = {p["name"]: p for p in out["parameters"]}
+    params = {p["parameter"]: p for p in out["parameters"]}
     for name in binding.overrides.get("parameters", {}):
         if name not in params:
             problems.append(f"parameter value for '{name}' has no definition")
@@ -157,15 +159,15 @@ def parameter_values(profile: dict, binding: AssetBinding) -> dict[str, Any]:
     vals = {}
     ov = binding.overrides.get("parameters", {})
     for p in profile["parameters"]:
-        vals[p["name"]] = ov.get(p["name"], p["default"])
+        vals[p["parameter"]] = ov.get(p["parameter"], p["default"])
     return vals
 
 
 def validate_parameter_values(profile: dict, values: dict, *, typed_names: set[str]) -> dict:
-    """Validate a parameter value patch against definitions. ``typed_names`` are template params."""
+    """Validate a parameter value patch against a *resolved* profile. ``typed_names`` are template params."""
     if not isinstance(values, dict) or not values:
         raise ValidationError("parameter patch must be a non-empty object")
-    defs = {p["name"]: p for p in profile["parameters"]}
+    defs = {p["parameter"]: p for p in profile["parameters"]}
     out = {}
     for name, value in values.items():
         d = defs.get(name)

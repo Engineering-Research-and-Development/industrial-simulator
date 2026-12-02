@@ -17,7 +17,7 @@ _UNITS: dict[str, tuple[str, float, float]] = {
     "kg": ("mass", 1.0, 0.0), "g": ("mass", 1e-3, 0.0), "t": ("mass", 1e3, 0.0), "lb": ("mass", 0.45359237, 0.0),
     "s": ("time", 1.0, 0.0), "ms": ("time", 1e-3, 0.0), "min": ("time", 60.0, 0.0), "h": ("time", 3600.0, 0.0),
     "rpm": ("rotation", 1.0, 0.0), "Hz": ("frequency", 1.0, 0.0), "kHz": ("frequency", 1e3, 0.0),
-    "%": ("ratio", 0.01, 0.0), "ratio": ("ratio", 1.0, 0.0),
+    "%": ("ratio", 0.01, 0.0), "ratio": ("ratio", 1.0, 0.0), "fraction": ("ratio", 1.0, 0.0),
     "W": ("power", 1.0, 0.0), "kW": ("power", 1e3, 0.0),
     "V": ("voltage", 1.0, 0.0), "mV": ("voltage", 1e-3, 0.0), "A": ("current", 1.0, 0.0), "mA": ("current", 1e-3, 0.0),
     "mm/s": ("velocity", 1e-3, 0.0), "m/s": ("velocity", 1.0, 0.0),
@@ -40,3 +40,16 @@ def convert(value: float, from_unit: str | None, to_unit: str | None) -> float:
 
 def known_units() -> list[str]:
     return sorted(_UNITS)
+
+
+def dimension(unit: str | None) -> str | None:
+    """Physical dimension of a known unit (``None`` for blank or unknown units)."""
+    entry = _UNITS.get(unit or "")
+    return entry[0] if entry else None
+
+
+def units_by_dimension() -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for u, (dim, _f, _o) in sorted(_UNITS.items()):
+        out.setdefault(dim, []).append(u)
+    return out

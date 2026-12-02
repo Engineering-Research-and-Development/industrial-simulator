@@ -56,6 +56,7 @@ class Producer(Asset):
         attrs = raw.get("attributes") or {}
         if not isinstance(attrs, dict):
             raise ValidationError("attributes must be an object")
+        attrs = sim.catalogue.check_static_attributes(sim, attrs, ptid, "attributes")
         from ..industrial.definitions import normalize_mappings
         mappings = normalize_mappings(raw.get("attribute_mappings"))
         return {

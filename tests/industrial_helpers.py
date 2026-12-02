@@ -3,13 +3,13 @@
 from conftest import basic_sim, port
 
 FURNACE_PROFILE = {
-    "parameters": [{"name": "setpoint", "type": "number", "unit": "degC", "default": 900, "min": 0, "max": 2000}],
+    "parameters": [{"parameter": "setpoint", "default": 900}],
     "sensors": [
-        {"id": "temp", "unit": "degC", "external_key": "TT101", "sample_interval_s": 5,
+        {"measurement": "temp", "external_key": "TT101", "sample_interval_s": 5,
          "model": {"type": "first_order", "target": "param.setpoint", "time_constant_s": 20, "initial": 20}},
-        {"id": "pressure", "unit": "bar", "model": {"type": "constant", "value": 2.0}, "sample_interval_s": 10},
+        {"measurement": "pressure", "model": {"type": "constant", "value": 2.0}, "sample_interval_s": 10},
     ],
-    "composites": [{"id": "health", "expression": "clamp(sensor.temp / param.setpoint, 0, 1)"}],
+    "composites": [{"measurement": "health", "expression": "clamp(sensor.temp / param.setpoint, 0, 1)"}],
     "conditions": [{"id": "cold", "severity": "warning", "activation": "sensor.temp < 500",
                     "deactivation": "sensor.temp > 520",
                     "effects": [{"target": "processing_time_s", "op": "multiply", "value": 2}]}],
@@ -26,15 +26,12 @@ def furnace_type(sim, *, type_id="furnace", config=None, profile=None):
 def attribute_sim(seed: int = 1):
     """Product types with attribute definitions and a recipe with a main product and a by-product."""
     sim = basic_sim(seed)
-    sim.update_product_type("ore", {"attributes": [{"name": "purity", "type": "number", "default": 0.9}]})
+    sim.update_product_type("ore", {"attributes": [{"attribute": "purity", "default": 0.9}]})
     sim.update_product_type("metal", {"attributes": [
-        {"name": "temperature", "type": "number", "unit": "degC"},
-        {"name": "grade", "type": "string"},
-        {"name": "ore_purity", "type": "number"},
-        {"name": "batch_code", "type": "string"}]})
+        {"attribute": "temperature"}, {"attribute": "grade"}, {"attribute": "ore_purity"},
+        {"attribute": "batch_code"}]})
     sim.update_product_type("slag", {"attributes": [
-        {"name": "pressure", "type": "number", "unit": "bar"},
-        {"name": "source_cycle", "type": "string"}]})
+        {"attribute": "pressure"}, {"attribute": "source_cycle"}]})
     sim.add_recipe({"id": "smelt", "name": "Smelt", "processing_time_s": 30,
                     "inputs": [{"product_type_id": "ore", "quantity": 1}],
                     "outputs": [

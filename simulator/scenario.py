@@ -21,12 +21,14 @@ from pathlib import Path
 from .assets import Conveyor
 from .engine import DEFAULT_ORDER_ID, Simulation
 from .errors import ConflictError, NotFoundError, StorageError, ValidationError
+from .industrial.catalogue import Catalogue
+from .migrations import CURRENT_FORMAT, migrate_scenario
 from .storage import BUILTIN_SCENARIO_DIR, DEFAULT_CHECKPOINT_DIR, atomic_write, fs_errors
 
 SCENARIO_DIR = BUILTIN_SCENARIO_DIR
 CHECKPOINT_DIR = DEFAULT_CHECKPOINT_DIR
 _NAME = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
-SCENARIO_FORMAT = "industrial-sim-scenario/v1"
+SCENARIO_FORMAT = CURRENT_FORMAT
 
 
 def export_scenario(sim: Simulation) -> dict:
@@ -50,6 +52,7 @@ def export_scenario(sim: Simulation) -> dict:
         "name": sim.name,
         **({"description": sim.description} if getattr(sim, "description", "") else {}),
         "seed": sim.seed,
+        "catalogue": sim.catalogue.to_dict(),
         "product_types": [p.to_dict() for p in sim.product_types.values()],
         "recipes": [r.to_dict() for r in sim.recipes.values()],
         "production_orders": [o.to_dict() for o in sim.orders.values() if o.id != DEFAULT_ORDER_ID],
@@ -64,12 +67,11 @@ def export_scenario(sim: Simulation) -> dict:
 
 
 def load_scenario(data: dict, *, seed: int | None = None, event_log_limit: int | None = None) -> Simulation:
-    """Build a new simulation from a scenario document. Raises ValidationError atomically."""
-    if not isinstance(data, dict):
-        raise ValidationError("scenario must be a JSON object")
-    fmt = data.get("format", SCENARIO_FORMAT)
-    if fmt != SCENARIO_FORMAT:
-        raise ValidationError(f"unsupported scenario format {fmt!r} (expected {SCENARIO_FORMAT!r})")
+    """Build a new simulation from a scenario document. Raises ValidationError atomically.
+
+    Older formats are migrated first (:func:`simulator.migrations.migrate_scenario`); the migration
+    report is kept on ``sim.migration_report``. Migration conflicts raise ``MigrationError``."""
+    data, report = migrate_scenario(data)
     for key in ("product_types", "production_orders", "recipes", "assets", "asset_types"):
         if not isinstance(data.get(key, []), list):
             raise ValidationError(f"'{key}' must be a list")
@@ -78,7 +80,9 @@ def load_scenario(data: dict, *, seed: int | None = None, event_log_limit: int |
         raise ValidationError("seed must be an integer or null")
     sim = Simulation(s, event_log_limit=event_log_limit, name=str(data.get("name") or "untitled"))
     sim.description = str(data.get("description") or "")
+    sim.migration_report = report
     try:
+        sim.catalogue = Catalogue.from_dict(data.get("catalogue"))
         for pt in data.get("product_types", []):
             sim.add_product_type(pt)
         for o in data.get("production_orders", []):
@@ -203,13 +207,13 @@ def new_scenario(current: Simulation, *, name: str, description: str = "", seed:
                  keep_catalog: bool = True, keep_asset_types: bool = True) -> Simulation:
     """A fresh, empty plant (no assets, conveyors or dataset sessions) at t=0.
 
-    The catalogues of ``current`` – product types, recipes, production orders and (optionally) asset
+    The data catalogue of ``current`` is always carried over. The catalogues of ``current`` – product types, recipes, production orders and (optionally) asset
     types – are carried over; the per-kind default asset types always exist in the new scenario."""
     if not isinstance(name, str) or not name.strip():
         raise ValidationError("scenario name must be a non-empty string")
     src = export_scenario(current)
     doc = {"format": SCENARIO_FORMAT, "name": name.strip(), "description": str(description or ""),
-           "seed": src["seed"] if seed is None else seed, "assets": []}
+           "seed": src["seed"] if seed is None else seed, "catalogue": src["catalogue"], "assets": []}
     if keep_catalog:
         doc.update(product_types=src["product_types"], recipes=src["recipes"],
                    production_orders=src["production_orders"])

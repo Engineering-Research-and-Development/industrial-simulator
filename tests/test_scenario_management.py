@@ -60,7 +60,8 @@ def test_new_assets_get_the_default_type(client):
 
 def test_default_type_template_applies_to_new_assets(client):
     c = client
-    prof = {"parameters": [{"name": "zone", "type": "string", "default": "A"}]}
+    ok(c.post("/api/catalogue/machine-parameters", json={"id": "zone", "name": "Zone", "data_type": "string"}), 201)
+    prof = {"parameters": [{"parameter": "zone", "default": "A"}]}
     ok(c.put("/api/asset-types/default-sink", json={"profile": prof}))
     s = ok(c.post("/api/assets", json={"kind": "sink", "name": "S2"}), 201)
     desc = ok(c.get(f"/api/assets/{s['id']}/industrial"))

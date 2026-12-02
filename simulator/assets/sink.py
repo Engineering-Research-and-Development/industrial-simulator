@@ -47,6 +47,8 @@ class Sink(Asset):
         if not isinstance(crit_raw, list):
             raise ValidationError("completion_criteria must be a list")
         criteria = [validate_condition(c, f"completion_criteria[{i}]") for i, c in enumerate(crit_raw)]
+        for i, c in enumerate(criteria):
+            sim.catalogue.check_condition(c, f"completion_criteria[{i}]")
         return {"accepted_product_type_ids": accepted, "capacity": cap, "completion_criteria": criteria,
                 "initial_state": parse_initial_state(raw)}
 
