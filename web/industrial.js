@@ -339,45 +339,62 @@ STACKED_TYPES.add("sensorDefs");
 const TYPE_KINDS_UI = ["producer", "transformer", "conveyor", "splitter", "sink"];
 function typeFields(editing) {
   return [
-    { key: "name", label: "Name", type: "text", placeholder: "e.g. Electric arc furnace" },
+    { key: "name", label: "Name", type: "text", placeholder: "e.g. Electric arc furnace", help: "Human-readable name of this reusable machine model." },
     { key: "id", label: "ID", type: "text", readonly: editing, placeholder: "auto from name", help: editing ? "IDs are immutable" : "Letters, digits, - and _" },
     editing ? { key: "kind", label: "Asset class", type: "text", readonly: true }
-      : { key: "kind", label: "Asset class", type: "select", options: TYPE_KINDS_UI },
+      : { key: "kind", label: "Asset class", type: "select", options: TYPE_KINDS_UI,
+        help: "Behaviour and condition effects are available for producers and transformers." },
     { key: "description", label: "Description", type: "text", multiline: true },
-    { key: "config", label: "Template configuration", type: "kv", addLabel: "+ Add setting",
-      help: "Default configuration of every instance (e.g. speed_pct = 80). Instances may override it." },
-    { key: "parameters", label: "Parameters", type: "paramUsages",
-      help: "Machine parameters from the data catalogue (Data tab), usable as param.<id>. Default and range may only narrow the catalogue definition" },
-    { key: "sensors", label: "Sensors", type: "sensorDefs",
-      help: "Sensor measurements from the data catalogue. 'none' = fed by external data; other models simulate the signal" },
+    { section: "1. Template configuration", collapsed: true, fields: [
+      { key: "config", label: "Default settings", type: "kv", addLabel: "+ Add setting",
+        help: "Default configuration of every deployed instance, e.g. speed_pct = 80. Instances may override it." }] },
+    { section: "2. Machine parameters", collapsed: true, fields: [
+      { key: "parameters", label: "Parameters", type: "paramUsages",
+        help: "Operating settings from the data catalogue, usable as param.<id> (e.g. setpoint). Default and range may only narrow the catalogue definition." }] },
+    { section: "3. Sensors", collapsed: true, fields: [
+      { key: "sensors", label: "Sensors", type: "sensorDefs",
+        help: "Sensor measurements from the data catalogue, usable as sensor.<id>. 'none' = fed by external data; other models simulate the signal." }] },
+    { section: "4. Composite measurements", collapsed: true, fields: [
+      { key: "composites", label: "Composites", type: "compositeDefs",
+        help: "Values calculated from other measurements, usable as composite.<id>. Example: clamp(sensor.temp / param.setpoint, 0, 1)." }] },
+    { section: "5. Working conditions", collapsed: true, fields: [
+      { key: "conditions", label: "Conditions", type: "conditionDefs",
+        help: "Classify the machine as normal, warning or critical from measurements and parameters. Example: 'overheating', critical, active when sensor.temp > 950, clears when sensor.temp < 900. " +
+          "Optional effects change production (e.g. speed_pct x 0.5, defect_probability + 0.1) or the action stops / blocks the machine. Changes apply from the next cycle; running cycles are never altered." }] },
+    { section: "6. Behaviour", collapsed: true, fields: [
+      { key: "behaviors", label: "Behaviour models", type: "behaviorDefs",
+        help: "Compute a production feature (processing time, quality, defect probability, speed...) from parameters, measurements and conditions with a safe expression. " +
+          "Example: output defect_probability = 0.02 + 0.1 * condition.overheating. Evaluated at cycle start." }] },
   ];
 }
 function typeToForm(t) {
+  const p = t.profile || {};
   return { id: t.id, name: t.name, kind: t.kind, description: t.description || "", config: t.config || {},
-    parameters: t.profile?.parameters || [], sensors: t.profile?.sensors || [] };
+    parameters: p.parameters || [], sensors: p.sensors || [], composites: p.composites || [], conditions: p.conditions || [],
+    behaviors: p.behaviors || [] };
 }
 function typeFromForm(v, base) {
   const params = (v.parameters || []).filter((p) => p.parameter);
+  const keep = (list, key) => (list || []).filter((x) => x[key]);
   return { id: v.id || slug(v.name || ""), name: v.name, kind: v.kind, description: v.description, config: v.config || {},
-    profile: { ...(base?.profile || {}), parameters: params, sensors: (v.sensors || []).filter((x) => x.measurement) } };
-}
-async function saveType(existing, body) {
+    profile: { ...(base?.profile || {}), parameters: params, sensors: keep(v.sensors, "measurement"),
+      composites: keep(v.composites, "measurement"), conditions: (v.conditions || []).filter((x) => x.id || x.activation),
+      behaviors: (v.behaviors || []).filter((x) => x.id || x.expression) } };
+}async function saveType(existing, body) {
   if (existing) { const { id, kind, ...rest } = body; await api("PUT", `/api/asset-types/${enc(existing.id)}`, rest); }
   else await api("POST", "/api/asset-types", body);
   toast(existing ? "Asset type saved (new version)" : "Asset type created", true);
   renderAssetTypes();
 }
-// Form-based create / edit. Composites, conditions and behaviors are kept and editable via "Edit as JSON…".
+// Form-based create / edit; "Edit as JSON…" remains available for advanced fields.
 async function typeFormDialog(existing) {
   const ctx = await loadCtx();
   const base = existing || { kind: "transformer", config: {}, profile: {} };
-  const extra = ["composites", "conditions", "behaviors"].map((s) => [s, (base.profile?.[s] || []).length]).filter(([, n]) => n);
   const form = openFormDialog({
     title: existing ? `Edit asset type ${existing.id} (v${existing.version})` : "New asset type",
-    subtitle: existing ? `Saving creates a new version; instances keep their bound version until updated.${extra.length
-      ? ` Also contains ${extra.map(([s, n]) => `${n} ${s}`).join(", ")} (edit as JSON).` : ""}`
-      : "Templates for assets of one class: default configuration plus an industrial profile (parameters, sensors…).",
-    fields: typeFields(!!existing), value: existing ? typeToForm(existing) : { kind: "transformer", config: {}, parameters: [], sensors: [] },
+    subtitle: existing ? "Saving creates a new version; instances keep their bound version (and instance overrides) until updated, and active cycles are never changed."
+      : "A reusable template for one asset class. Fill in the sections below; every parameter and measurement is picked from the data catalogue. The configuration is validated before saving.",
+    fields: typeFields(!!existing), value: existing ? typeToForm(existing) : { kind: "transformer", config: {}, parameters: [], sensors: [], composites: [], conditions: [], behaviors: [] },
     ctx, submitLabel: existing ? "Save new version" : "Create type",
     onBuilt: (f, box) => {
       if (!existing) {
@@ -393,8 +410,11 @@ async function typeFormDialog(existing) {
         onclick: () => typeJsonDialog(null, { ...typeFromForm(f.get(), base), profile: PROFILE_SKELETON }) }, "Example…"));
     },
     onSubmit: async (v) => {
-      if (!v.name) throw new Error("name is required");
-      await saveType(existing, typeFromForm(v, base));
+      const body = typeFromForm(v, base);
+      if (existing) body.kind = existing.kind;
+      const problems = await validateTypeDraft(body, ctx);
+      if (problems.length) throw new Error(`Cannot save – please fix:\n• ${problems.join("\n• ")}`);
+      await saveType(existing, body);
     },
   });
   return form;
