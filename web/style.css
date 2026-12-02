@@ -214,3 +214,13 @@ table.hist.fixed td { overflow: hidden; text-overflow: ellipsis; white-space: no
 .expr-cell { display: inline-flex; gap: 4px; flex: 1 1 260px; min-width: 0; }
 .expr-cell .expr { flex: 1; min-width: 0; font-family: monospace; }
 .expr-cell .var-pick { flex: 0 0 96px; }
+
+/* product passport: attributes, provenance, lineage */
+div.small { font-size: 11px; }
+.chip.warn { background: #5a4a1a; color: #ffe0a3; }
+table.attrs td { vertical-align: top; }
+table.attrs details > summary { cursor: pointer; }
+.kv.prov { grid-template-columns: 90px 1fr; margin: 4px 0 2px; padding: 4px 6px; background: #1f242b; border-radius: 4px; }
+ul.tree.lineage li { margin: 2px 0; }
+.rows .line:has(.map-explain) { flex-wrap: wrap; }
+.rows .line .map-explain { flex: 1 0 100%; order: 99; margin: 0 0 4px 2px; font-size: 11px; }

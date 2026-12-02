@@ -660,9 +660,17 @@ document.body.addEventListener("click", (ev) => {
   const pid = ev.target?.dataset?.pid;
   if (pid) openProduct(pid);
 });
-function lineageHtml(n) {
-  return `<li><span class="link" data-pid="${esc(n.id)}">${esc(n.label)}</span> (${esc(n.product_type_id)}${n.is_defective ? ", defective" : ""})
-    ${n.parents && n.parents.length ? `<ul class="tree">${n.parents.map(lineageHtml).join("")}</ul>` : ""}${n.truncated ? " …" : ""}</li>`;
+function lineageHtml(n, root = true) {
+  const meta = [n.product_type_id, n.status, n.origin_asset_id ? `made at ${n.origin_asset_id}` : "",
+    n.recipe_id ? `recipe ${n.recipe_id}` : "", n.lot_number ? `lot ${n.lot_number}` : "",
+    n.quality_score !== null && n.quality_score !== undefined ? `q=${(+n.quality_score).toFixed(3)}` : "",
+    n.production_timestamp !== null && n.production_timestamp !== undefined ? `t=${fmt(n.production_timestamp)}` : ""].filter(Boolean);
+  const kids = n.parents || [];
+  return `<li><span class="link" data-pid="${esc(n.id)}" title="${esc(n.origin_cycle_id ? `origin cycle ${n.origin_cycle_id}` : "")}">${esc(n.label)}</span>
+    ${root ? '<span class="chip">this product</span>' : ""}${n.is_defective ? '<span class="chip bad">defective</span>' : ""}
+    <span class="muted">${esc(meta.join(" · "))}</span>
+    ${kids.length ? `<div class="muted small">made from ${kids.length} input product${kids.length > 1 ? "s" : ""}:</div><ul class="tree">${kids.map((k) => lineageHtml(k, false)).join("")}</ul>` : ""}
+    ${n.truncated ? '<div class="muted small">… older inputs not shown (open an input to continue)</div>' : ""}</li>`;
 }
 // Inherited entries from the same batch/cycle differ only by product: collapse them into one row.
 function groupHistory(history) {
@@ -691,20 +699,65 @@ function attrChips(attrs) {
   return Object.entries(attrs || {}).filter(([k, v]) => !HIDDEN_ATTRS.has(k) && v !== null && v !== undefined)
     .map(([k, v]) => `<span class="chip"><b>${esc(k.replace(/_/g, " "))}</b> ${attrValue(v)}</span>`).join("");
 }
+function machineContextHtml(ctx) {
+  const n = Object.keys(ctx || {}).length;
+  if (!n) return '<span class="muted">–</span>';
+  return `<details><summary class="muted">machine context (${n})</summary><div class="chips">${attrChips(ctx)}</div></details>`;
+}
 function historyHtml(history) {
   const groups = groupHistory(history);
-  return `<h4>History (${groups.length} steps from ${history.length} entries; inherited steps in italics)</h4>
-    <table class="hist"><tr><th>activity</th><th>type</th><th>start</th><th>end</th><th>case</th><th>product(s)</th><th>attributes</th></tr>
-    ${groups.map((g) => {
+  return `<h4>Product history <span class="muted">(chronological · ${groups.length} steps from ${history.length} entries · inherited steps of input products in italics)</span></h4>
+    <p class="hint">Each step is an activity the product (or one of its inputs) went through. <b>Product attributes</b> are values recorded about the product at that step;
+    <b>machine context</b> (sensor readings, working conditions, speed …) describes the machine while the step ran and is kept separate –
+    the machine's full operational history is in the asset inspector and the machine datasets.</p>
+    <table class="hist"><tr><th>#</th><th>activity</th><th>type</th><th>start</th><th>end</th><th>duration</th><th>cycle</th><th>product(s)</th><th>product attributes</th><th>machine context</th></tr>
+    ${groups.map((g, i) => {
       const own = !g.inherited;
       const prod = own ? "self" : g.products.length === 1
         ? `<span class="link" data-pid="${esc(g.products[0])}">${esc(g.products[0].slice(0, 12))}…</span>`
         : `<details><summary>${g.products.length} products${g.defective ? ` · ${g.defective} defective` : ""}</summary>
             ${g.products.map((p) => `<span class="link" data-pid="${esc(p)}">${esc(p.slice(0, 12))}…</span>`).join(" ")}</details>`;
       const defect = g.products.length === 1 && g.defective ? '<span class="chip bad">defective</span>' : "";
-      return `<tr class="${own ? "" : "inherited"}"><td title="${esc(g.attributes.activity_name || "")}">${esc(g.activity)}</td><td>${esc(g.activity_type)}</td>
-        <td>${fmt(g.timestamp_start)}</td><td>${fmt(g.timestamp_end)}</td><td>${esc(g.case_id)}</td><td>${prod}</td>
-        <td class="chips">${defect}${attrChips(g.attributes)}</td></tr>`;
+      const role = g.attributes.role ? `<span class="chip">${esc(g.attributes.role)}</span>` : "";
+      const { role: _r, ...attrs } = g.attributes;
+      return `<tr class="${own ? "" : "inherited"}"><td>${i + 1}</td><td title="${esc(attrs.activity_name || "")}">${esc(g.activity)}</td><td>${esc(g.activity_type)}</td>
+        <td>${fmt(g.timestamp_start)}</td><td>${fmt(g.timestamp_end)}</td><td>${g.duration_s === null || g.duration_s === undefined ? "–" : fmt(g.duration_s)}</td>
+        <td title="${esc(g.cycle_id || "")}">${g.cycle_id ? esc(g.cycle_id.slice(0, 12)) + "…" : "–"}</td><td>${prod}</td>
+        <td class="chips">${role}${defect}${attrChips(attrs)}</td><td>${machineContextHtml(g.machine_context)}</td></tr>`;
+    }).join("")}</table>`;
+}
+const METHOD_CLASS = { copied: "", aggregated: "", calculated: "", inherited: "", external: "", default: "warn", constant: "", unknown: "warn", "not populated": "bad" };
+function provenanceHtml(a) {
+  const x = a.explanation || {};
+  const src = x.source || {}, ev = x.evaluated || {};
+  const rows = [
+    ["populates", `${esc(a.name)} <code>${esc(a.attribute)}</code>${a.unit ? ` [${esc(a.unit)}]` : ""}`],
+    ["method", `${esc(x.method || "unknown")}${x.kind && x.kind !== x.method ? ` <span class="muted">(${esc(x.kind)})</span>` : ""}`],
+    ["source", esc(src.text || src.type_label || "–")],
+    ["evaluated", esc(ev.text || "–")],
+  ];
+  if (src.aggregation) rows.push(["aggregation", esc(src.aggregation)]);
+  if (x.transform) rows.push(["transform", esc(`value × ${x.transform.scale ?? 1} + ${x.transform.offset ?? 0}`)]);
+  if (x.note) rows.push(["note", esc(x.note)]);
+  if (!x.source && x.summary) rows.push(["", esc(x.summary)]);
+  if (src.input_product_ids?.length) rows.push(["from inputs", src.input_product_ids.map((p) => `<span class="link" data-pid="${esc(p)}">${esc(p.slice(0, 12))}…</span>`).join(" ")]);
+  return `<div class="kv prov">${rows.map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join("")}</div>`;
+}
+function attributesHtml(attrs) {
+  if (!attrs?.length) return '<h4>Product attributes</h4><p class="hint">This product type declares no attributes and none were recorded.</p>';
+  return `<h4>Product attributes <span class="muted">(${attrs.length} · names, units and descriptions from the data catalogue)</span></h4>
+    <p class="hint">Click an attribute to see where its value came from: which sensor, measurement, parameter or input attribute provided it,
+    whether it was copied, calculated, aggregated or inherited, and when the mapping was evaluated.</p>
+    <table class="hist attrs"><tr><th>attribute</th><th>value</th><th>unit</th><th>origin</th></tr>
+    ${attrs.map((a) => {
+      const x = a.explanation || {};
+      const m = x.method || "unknown";
+      const v = a.value === null || a.value === undefined ? '<span class="muted">not recorded</span>' : attrValue(a.value);
+      const flags = [a.required ? "required" : "", !a.declared ? "not declared by type" : "", !a.in_catalogue ? "not in catalogue" : ""].filter(Boolean);
+      return `<tr><td title="${esc(a.description || "")}"><b>${esc(a.name)}</b> <code class="muted">${esc(a.attribute)}</code>
+          ${flags.map((f) => `<span class="chip">${esc(f)}</span>`).join("")}${a.description ? `<div class="muted small">${esc(a.description)}</div>` : ""}</td>
+        <td>${v}</td><td>${esc(a.unit || "")}</td>
+        <td><details><summary><span class="chip ${METHOD_CLASS[m] ?? ""}">${esc(m)}</span> ${esc(x.source?.text || x.summary || "")}</summary>${provenanceHtml(a)}</details></td></tr>`;
     }).join("")}</table>`;
 }
 async function openProduct(pid) {
@@ -717,15 +770,16 @@ async function openProduct(pid) {
     <div class="kv">${Object.entries(id).map(([k, v]) => `<div>${esc(k)}</div><div>${esc(v)}</div>`).join("")}
       <div>status</div><div>${esc(cs.status)}</div>
       <div>location</div><div>${esc(JSON.stringify(cs.location))}</div>
-      <div>defective</div><div>${cs.is_defective}</div>
+      <div>defective</div><div>${cs.is_defective}${cs.defect_cause ? ` – ${esc(cs.defect_cause)}` : ""}</div>
       <div>quality score</div><div>${cs.quality_score ?? "–"}</div>
       <div>orders</div><div>${esc((pv.production_order_ids || []).join(", "))}</div>
       <div>origin cycle</div><div>${esc(pv.origin_cycle_id || "")}</div>
       <div>children</div><div>${children.map((c) => `<span class="link" data-pid="${esc(c)}">${esc(c.slice(0, 12))}…</span>`).join(" ") || "–"}</div>
     </div>
-    <h4>Lineage</h4><ul class="tree">${lineageHtml(r.lineage)}</ul>
+    ${attributesHtml(r.attributes)}
     ${historyHtml(r.history)}
-    <h4>Raw record</h4><pre>${esc(JSON.stringify(r, null, 1)).slice(0, 20000)}</pre>`;
+    <h4>Product lineage <span class="muted">(this product and the input products it was made from)</span></h4><ul class="tree lineage">${lineageHtml(r.lineage)}</ul>
+    <details><summary><b>Raw record</b></summary><pre>${esc(JSON.stringify(r, null, 1)).slice(0, 20000)}</pre></details>`;
   $("#modal").classList.remove("hidden");
 }
 $("#modal-close").onclick = () => $("#modal").classList.add("hidden");

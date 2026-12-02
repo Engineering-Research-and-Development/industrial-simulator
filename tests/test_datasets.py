@@ -93,8 +93,11 @@ def test_cycle_and_product_datasets_join():
     assert metal and slag
     for p in metal + slag:
         assert p["cycle_id"] in cycles                         # product.cycle_id -> cycle.cycle_id
-        assert p["cycle_temp_avg"] == cycles[p["cycle_id"]]["temp_avg"]
+        assert p["asset_id"] == cycles[p["cycle_id"]]["asset_id"] == "t"
+        assert p["production_order_id"] == cycles[p["cycle_id"]]["production_order_id"]
+        assert p["product_id"] in cycles[p["cycle_id"]]["output_product_ids"]
     assert metal[0]["attr_temperature_source"] == "measurement" and metal[0]["attr_pressure"] is None
+    assert metal[0]["attr_temperature_method"] == "aggregated"
     assert slag[0]["attr_pressure"] is not None and slag[0]["attr_grade"] is None
     _, sensor, _ = ds.table(s.id, "sensor")
     raw_cids = {r["cycle_id"] for r in sensor if r["asset_id"] == "t" and r["cycle_id"]}
@@ -103,6 +106,83 @@ def test_cycle_and_product_datasets_join():
     ds2 = ds.create_session({"config": {"product_types": ["slag"], "attributes": ["pressure"],
                                         "assets": ["t"], "measurements": ["temp"]}})
     assert ds2.status == "created"
+
+
+def test_product_datasets_exclude_machine_data():
+    sim = line()
+    ds = sim.datasets
+    s = ds.create_session({"autostart": True})
+    sim.start()
+    sim.run_until(400)
+    ds.stop(s.id)
+    cols, products, _ = ds.table(s.id, "product")
+    machine_cols = {c for c in ds.table(s.id, "cycle")[0] if c.startswith(("temp_", "pressure_", "health_"))}
+    assert machine_cols and not machine_cols & set(cols)
+    assert not any((c.startswith("cycle_") and c != "cycle_id") or c in ("speed_pct", "working_conditions") for c in cols)
+    metal = next(p for p in products if p["product_type_id"] == "metal")
+    # product history: chronological per product, product attributes only, joinable to machine data
+    _, hist, _ = ds.table(s.id, "product_history")
+    own = [h for h in hist if h["product_id"] == metal["product_id"]]
+    assert own and [h["seq"] for h in own] == sorted(h["seq"] for h in own)
+    out = next(h for h in own if h["role"] == "output")
+    assert out["cycle_id"] == metal["cycle_id"] and out["asset_id"] == "t"
+    attrs = json.loads(out["attributes"])
+    assert "quality_score" in attrs and not {"readings", "transformer_speed", "working_conditions"} & set(attrs)
+    assert not any(h["inherited"] for h in hist)
+    ds.update_session(s.id, {"config": {"include_inherited_history": True}})
+    _, hist2, _ = ds.table(s.id, "product_history")
+    assert any(h["inherited"] and h["product_id"] == metal["product_id"] for h in hist2)
+    # long-format attributes with catalogue units and provenance
+    _, attrs, _ = ds.table(s.id, "product_attribute")
+    temp = next(a for a in attrs if a["product_id"] == metal["product_id"] and a["attribute"] == "temperature")
+    assert temp["method"] == "aggregated" and temp["source_type"] == "measurement" and temp["source_ref"] == "temp"
+    assert temp["cycle_id"] == metal["cycle_id"] and temp["observation_count"] > 0 and temp["explanation"]
+    inh = next(a for a in attrs if a["product_id"] == metal["product_id"] and a["attribute"] == "ore_purity")
+    assert inh["method"] == "inherited" and inh["input_product_ids"]
+    # configs written for the former combined product dataset still export
+    ds.update_session(s.id, {"config": {"columns": {"product": {"select": ["product_id", "working_conditions",
+                                                                           "cycle_temp_avg"], "rename": {}}}}})
+    assert ds.table(s.id, "product")[0] == ["product_id"]
+
+
+def test_product_record_attributes_and_history_separation():
+    sim = line()
+    sim.start()
+    sim.run_until(400)
+    metal = next(p for p in sim.products.values() if p.product_type_id == "metal")
+    rec = sim.product_record(metal.id)
+    attrs = {a["attribute"]: a for a in rec["attributes"]}
+    temp = attrs["temperature"]
+    assert temp["unit"] and temp["name"] and temp["declared"]
+    exp = temp["explanation"]
+    assert exp["method"] == "aggregated" and exp["source"]["ref"] == "temp"
+    assert exp["evaluated"]["trigger"] == "cycle_end" and exp["evaluated"]["cycle_id"] == metal.origin_cycle_id
+    assert exp["summary"]
+    assert attrs["ore_purity"]["explanation"]["method"] == "inherited"
+    hist = rec["history"]
+    assert [(h["timestamp_start"], h["seq"]) for h in hist] == sorted((h["timestamp_start"], h["seq"]) for h in hist)
+    out = next(h for h in hist if h["activity"] == "t" and not h["inherited"])
+    assert "readings" not in out["attributes"] and "readings" in out["machine_context"]
+
+
+def test_machine_dataset_identity_and_configuration():
+    sim = line()
+    ds = sim.datasets
+    s = ds.create_session({"autostart": True, "config": {"assets": ["t"]}})
+    sim.start()
+    sim.run_until(100)
+    old = sim.get_asset("t").config["speed_pct"]
+    sim.update_config("t", {"speed_pct": 50})
+    sim.run_until(200)
+    ds.stop(s.id)
+    _, rows, _ = ds.table(s.id, "machine")
+    start = next(r for r in rows if r["record_type"] == "state_at_start")
+    assert start["asset_kind"] == "transformer" and start["asset_type_id"]
+    assert json.loads(start["parameters"])
+    change = next(r for r in rows if r["record_type"] == "config_change" and r["timestamp"] == 100)
+    assert json.loads(change["parameters"])["speed_pct"] == {"old": old, "new": 50}
+    _, cycles, _ = ds.table(s.id, "cycle")
+    assert cycles and all(c["asset_type_id"] == start["asset_type_id"] for c in cycles)
 
 
 def test_filters_and_column_shaping():
@@ -168,7 +248,12 @@ def test_csv_export_manifest_and_bundle():
         man = json.loads(z.read("manifest.json"))
     assert man["datasets"]["cycle"]["rows"] == len(rows) and man["seed"] == sim.seed
     assert {"from": "product.cycle_id", "to": "cycle.cycle_id"} in man["relationships"]
+    assert all(r["from"].split(".")[0] in ("cycle", "product") for r in man["relationships"])
     assert man["datasets"]["cycle"]["units"]["duration_s"] == "s"
+    assert man["datasets"]["product"]["scope"] == "product" and man["datasets"]["cycle"]["scope"] == "machine"
+    assert man["datasets"]["product"]["column_metadata"]["attr_temperature"]["catalogue"]["id"] == "temperature"
+    assert man["datasets"]["cycle"]["column_metadata"]["temp_avg"]["catalogue"]["kind"] == "sensor-measurements"
+    assert "timestamps" in man["conventions"]
 
 
 def test_continuous_collector_and_persistence():

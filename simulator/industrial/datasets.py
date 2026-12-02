@@ -1,13 +1,30 @@
 """Dataset collection: continuous collection and explicit collection sessions.
 
-The collector observes the simulation (simulated and externally ingested data alike) and builds
-four related datasets that can be joined through ``asset_id``, ``cycle_id``, ``product_id`` and
-``production_order_ids``:
+The collector observes the simulation (simulated and externally ingested data alike) and builds two
+families of datasets that are independently meaningful and joined only through stable identifiers
+(``product_id``, ``asset_id``, ``cycle_id`` and ``production_order_id``):
+
+Product datasets (what happened *to products*):
+
+* ``product``           – one row per product: identity, type, order/cycle references, quality and
+  defect information and the product's attributes (``attr_<name>`` with provenance columns).
+* ``product_history``   – one row per product history entry (activity), chronological per product,
+  with the activity's product-related attributes. Machine context (speed, readings, working
+  conditions, ...) is *not* copied here; join ``cycle_id``/``asset_id`` to the machine datasets.
+* ``product_attribute`` – long format: one row per product attribute with value, catalogue unit and
+  full mapping provenance (source, method, evaluation time).
+
+Machine datasets (what happened *on machines*):
 
 * ``sensor``  – one row per sensor/composite observation (raw), or per periodic sample (sampled).
-* ``cycle``   – one row per finished production cycle with configurable measurement aggregations.
-* ``product`` – one row per product produced by collected cycles, joined with cycle/machine data.
-* ``machine`` – machine-level operational records (state intervals, working-condition transitions).
+* ``cycle``   – one row per finished production cycle: asset identity/type, parameters, working
+  conditions and configurable measurement aggregations.
+* ``machine`` – operational records: state intervals, working-condition transitions, configuration
+  snapshots and configuration changes.
+
+Product rows never contain machine measurements: a product dataset can be analysed alone and is linked
+to machine data by ``cycle_id``/``asset_id`` when needed. Names, units and descriptions of attributes,
+parameters and measurements come from the central data catalogue.
 
 Raw observations are captured live (they are otherwise evicted from bounded histories). Cycle and
 product rows are materialised at export time from the authoritative engine records, so later
@@ -29,8 +46,23 @@ import zipfile
 from typing import Any, Callable
 
 from ..errors import ConflictError, NotFoundError, ValidationError
+from .provenance import METHODS, explain, split_history_attributes
 
-DATASETS = ("sensor", "cycle", "product", "machine")
+PRODUCT_DATASETS = ("product", "product_history", "product_attribute")
+MACHINE_DATASETS = ("sensor", "cycle", "machine")
+DATASETS = PRODUCT_DATASETS + MACHINE_DATASETS
+SCOPES = {**{d: "product" for d in PRODUCT_DATASETS}, **{d: "machine" for d in MACHINE_DATASETS}}
+DESCRIPTIONS = {
+    "product": "One row per product: identity, type, order and cycle references, quality/defects, attributes",
+    "product_history": "One row per product history entry (activity), chronological per product",
+    "product_attribute": "One row per product attribute: value, unit and mapping provenance",
+    "sensor": "One row per sensor/composite observation (raw) or periodic sample",
+    "cycle": "One row per production cycle: asset, parameters, working conditions, measurement aggregates",
+    "machine": "Machine operational records: states, working conditions, configuration and changes",
+}
+KEYS = {"product": ["product_id"], "product_history": ["product_id", "entry_id"], "product_attribute": ["product_id", "attribute"],
+        "sensor": ["asset_id", "measurement_id", "timestamp", "observation_seq"], "cycle": ["cycle_id"],
+        "machine": ["asset_id", "timestamp", "record_type"]}
 AGGREGATIONS = ("avg", "min", "max", "initial", "final", "count")
 SAMPLING_MODES = ("event", "periodic", "both")
 START_TYPES = ("manual", "at_time")
@@ -45,17 +77,87 @@ DS_PRIORITY = 36
 SENSOR_COLUMNS = ["timestamp", "asset_id", "measurement_id", "kind", "row_type", "cycle_id", "product_id",
                   "value", "raw_value", "unit", "source", "quality", "source_timestamp", "received_at",
                   "message_id", "observation_seq"]
-CYCLE_COLUMNS = ["cycle_id", "asset_id", "kind", "recipe_id", "status", "source", "external_cycle_id",
-                 "start_time", "end_time", "duration_s", "lot_number", "production_order_ids", "input_quantity",
-                 "output_quantity", "defect_count", "end_reason", "config_version", "asset_type_id",
-                 "asset_type_version", "working_conditions", "classification"]
-PRODUCT_COLUMNS = ["product_id", "external_id", "product_type_id", "lot_number", "production_order_ids",
-                   "cycle_id", "asset_id", "recipe_id", "production_timestamp", "status", "is_defective",
-                   "quality_score", "parent_ids", "working_conditions"]
-MACHINE_COLUMNS = ["timestamp", "asset_id", "record_type", "state", "reason", "start_time", "end_time",
-                   "duration_s", "condition_id", "active", "severity"]
+CYCLE_COLUMNS = ["cycle_id", "asset_id", "asset_kind", "asset_type_id", "asset_type_version", "kind", "recipe_id",
+                 "status", "source", "external_cycle_id", "start_time", "end_time", "duration_s", "lot_number",
+                 "production_order_id", "production_order_ids", "input_product_ids", "output_product_ids",
+                 "input_quantity", "output_quantity", "defect_count", "end_reason", "config_version",
+                 "working_conditions", "classification"]
+PRODUCT_COLUMNS = ["product_id", "external_id", "label", "product_type_id", "product_type_name", "lot_number",
+                   "production_order_id", "production_order_ids", "cycle_id", "asset_id", "recipe_id",
+                   "production_timestamp", "terminal_at", "status", "is_defective", "defect_cause",
+                   "quality_score", "parent_ids", "history_entries"]
+PRODUCT_HISTORY_COLUMNS = ["product_id", "product_type_id", "entry_id", "seq", "entry_product_id", "inherited",
+                           "activity", "activity_name", "activity_type", "asset_id", "cycle_id",
+                           "production_order_id", "role", "timestamp_start", "timestamp_end", "duration_s",
+                           "attributes"]
+PRODUCT_ATTRIBUTE_COLUMNS = ["product_id", "product_type_id", "attribute", "attribute_name", "value", "unit",
+                             "data_type", "method", "source_type", "source_ref", "source_name", "aggregation",
+                             "status", "asset_id", "cycle_id", "evaluated_at", "observation_count",
+                             "input_product_ids", "formula", "explanation"]
+MACHINE_COLUMNS = ["timestamp", "asset_id", "asset_kind", "asset_type_id", "record_type", "state", "reason",
+                   "start_time", "end_time", "duration_s", "condition_id", "active", "severity", "cycle_id",
+                   "config_version", "parameters"]
 BASE_COLUMNS = {"sensor": SENSOR_COLUMNS, "cycle": CYCLE_COLUMNS, "product": PRODUCT_COLUMNS,
+                "product_history": PRODUCT_HISTORY_COLUMNS, "product_attribute": PRODUCT_ATTRIBUTE_COLUMNS,
                 "machine": MACHINE_COLUMNS}
+TIME_COLUMNS = {"timestamp", "received_at", "start_time", "end_time", "duration_s", "production_timestamp",
+                "terminal_at", "timestamp_start", "timestamp_end", "evaluated_at"}
+COLUMN_DOCS = {
+    "product_id": "Stable product identifier (joins product datasets)",
+    "asset_id": "Stable machine/asset identifier (joins machine datasets)",
+    "cycle_id": "Production cycle identifier (joins cycle, sensor and product datasets)",
+    "production_order_id": "Primary production order identifier",
+    "production_order_ids": "All production order identifiers (';'-separated)",
+    "parent_ids": "Input products consumed to make this product (';'-separated product_id values)",
+    "input_product_ids": "Products consumed by the cycle (';'-separated product_id values)",
+    "output_product_ids": "Products produced by the cycle (';'-separated product_id values)",
+    "entry_id": "Stable history entry identifier",
+    "seq": "Global, monotonic history sequence number (orders simultaneous entries)",
+    "inherited": "true when the entry belongs to an ancestor product",
+    "attributes": "Product-related activity attributes (JSON); machine context excluded",
+    "method": "How the value was obtained: copied, calculated, aggregated, inherited, constant, default, external",
+    "explanation": "Human-readable provenance explanation",
+    "defect_cause": "Cause recorded when the product was marked defective",
+    "parameters": "Machine configuration/parameters (JSON); for config_change rows the changed keys {old,new}",
+}
+# (from, to) column pairs that link datasets; only pairs whose datasets are both exported are listed.
+RELATIONSHIPS = [
+    ("product.cycle_id", "cycle.cycle_id"), ("product.asset_id", "cycle.asset_id"),
+    ("product.asset_id", "machine.asset_id"), ("product.production_order_id", "cycle.production_order_id"),
+    ("product.parent_ids", "product.product_id"),
+    ("product_history.product_id", "product.product_id"), ("product_history.cycle_id", "cycle.cycle_id"),
+    ("product_history.asset_id", "machine.asset_id"),
+    ("product_history.production_order_id", "product.production_order_id"),
+    ("product_attribute.product_id", "product.product_id"), ("product_attribute.cycle_id", "cycle.cycle_id"),
+    ("product_attribute.input_product_ids", "product.product_id"),
+    ("cycle.output_product_ids", "product.product_id"), ("cycle.input_product_ids", "product.product_id"),
+    ("sensor.cycle_id", "cycle.cycle_id"), ("sensor.asset_id", "cycle.asset_id"),
+    ("sensor.product_id", "product.product_id"),
+    ("machine.asset_id", "cycle.asset_id"), ("machine.cycle_id", "cycle.cycle_id"),
+]
+CONVENTIONS = {
+    "timestamps": "All time columns are simulation seconds since the simulation start; external ISO 8601 "
+                  "timestamps are preserved in sensor.source_timestamp.",
+    "missing_values": "A missing value is rendered according to missing.policy: 'empty' (empty cell), 'null' "
+                      "(NULL), 'fill' (missing.fill_value) or 'drop_row' (rows with any missing selected column "
+                      "are dropped). Non-finite numbers are treated as missing.",
+    "lists": "List values (e.g. parent_ids, production_order_ids) are joined with ';'.",
+    "objects": "Object values (e.g. attributes, parameters, working_conditions) are JSON with sorted keys.",
+    "repeated_measurements": "sensor rows keep every observation (long format); retried/duplicated messages are "
+                             "de-duplicated by (asset_id, measurement_id, message_id).",
+    "aggregation": "cycle rows aggregate each measurement over the observations of that cycle as "
+                   "<measurement>_<aggregation> (avg/min/max/initial/final/count); product rows never contain "
+                   "machine aggregates — attribute values derived from them carry their provenance instead.",
+    "multiple_products": "One product row per product; one product_history row per activity; one "
+                         "product_attribute row per product attribute. Cycles producing several products list "
+                         "them in cycle.output_product_ids.",
+    "identifiers": "product_id, asset_id, cycle_id and production_order_id are stable across datasets and exports.",
+}
+
+
+def _legacy_product_column(col: str) -> bool:
+    """Columns of the former combined product dataset that now live only in machine datasets."""
+    return col == "working_conditions" or (col.startswith("cycle_") and col != "cycle_id")
 
 
 def default_config() -> dict:
@@ -66,6 +168,7 @@ def default_config() -> dict:
         "sampling": {"mode": "event", "interval_s": 1.0},
         "aggregations": ["avg", "min", "max"],
         "cycle_parameters": ["speed_pct", "processing_time_s", "quality_score", "interval_s", "batch_quantity"],
+        "include_inherited_history": False,
         "time_window": {"start_s": None, "end_s": None},
         "cycle_filter": {"recipe_ids": [], "sources": [], "statuses": ["completed"]},
         "start": {"type": "manual", "at_s": None},
@@ -100,7 +203,11 @@ def normalize_config(raw: Any, current: dict | None = None) -> dict:
         raw = {}
     if not isinstance(raw, dict):
         raise ValidationError("dataset configuration must be an object")
-    base = copy.deepcopy(current or default_config())
+    base = default_config()
+    if current:
+        cur = copy.deepcopy(current)
+        base["columns"].update(cur.pop("columns", {}))
+        base.update(cur)
     unknown = set(raw) - set(base)
     if unknown:
         raise ValidationError(f"unknown dataset configuration field(s) {sorted(unknown)}")
@@ -109,10 +216,11 @@ def normalize_config(raw: Any, current: dict | None = None) -> dict:
                 "cycle_parameters"):
         if key in raw:
             cfg[key] = _str_list(raw[key], key)
-    if "include_composites" in raw:
-        if not isinstance(raw["include_composites"], bool):
-            raise ValidationError("include_composites must be a boolean")
-        cfg["include_composites"] = raw["include_composites"]
+    for key in ("include_composites", "include_inherited_history"):
+        if key in raw:
+            if not isinstance(raw[key], bool):
+                raise ValidationError(f"{key} must be a boolean")
+            cfg[key] = raw[key]
     if "datasets" in raw:
         ds = _str_list(raw["datasets"], "datasets")
         bad = [d for d in ds if d not in DATASETS]
@@ -539,25 +647,44 @@ class DatasetCollector:
             return
         s.machine_rows.append({c: row.get(c) for c in MACHINE_COLUMNS})
 
+    def _asset_meta(self, aid: str) -> dict:
+        a = self.sim.assets.get(aid)
+        b = self.sim.industrial.bindings.get(aid)
+        return {"asset_kind": a.kind if a else None, "asset_type_id": b.type_id if b else None}
+
+    def _parameters(self, aid: str) -> dict:
+        """Current machine configuration: scalar config values plus runtime (catalogue) parameters."""
+        a = self.sim.assets.get(aid)
+        out = {k: v for k, v in (a.config.items() if a else ()) if isinstance(v, (int, float, str, bool))}
+        rt = self.sim.industrial.runtime.get(aid)
+        if rt is not None:
+            out.update({k: v for k, v in rt.params.items() if isinstance(v, (int, float, str, bool))})
+        return out
+
     def _record_states(self, s: Session, marker: str) -> None:
         if "machine" not in s.config["datasets"]:
             return
         for a in self.sim.assets.values():
             if self._asset_ok(s, a.id):
-                self._machine_row(s, {"timestamp": self.sim.now, "asset_id": a.id, "record_type": f"state_at_{marker}",
-                                      "state": a.state, "reason": a.state_reason})
+                self._machine_row(s, {"timestamp": self.sim.now, "asset_id": a.id, **self._asset_meta(a.id),
+                                      "record_type": f"state_at_{marker}", "state": a.state, "reason": a.state_reason,
+                                      "cycle_id": getattr(a, "active_cycle_id", None),
+                                      "config_version": a.config_version, "parameters": self._parameters(a.id)})
 
     def on_condition(self, aid: str, cid: str, on: bool) -> None:
         cond = None
         rt = self.sim.industrial.runtime.get(aid)
         if rt is not None:
             cond = next((c for c in rt.profile["conditions"] if c["id"] == cid), None)
+        a = self.sim.assets.get(aid)
         for s in self.all_sessions():
             if s.running and "machine" in s.config["datasets"] and self._asset_ok(s, aid) \
                     and self._time_ok(s, self.sim.now):
-                self._machine_row(s, {"timestamp": self.sim.now, "asset_id": aid, "record_type": "condition",
-                                      "condition_id": cid, "active": on,
-                                      "severity": cond["severity"] if cond else None})
+                self._machine_row(s, {"timestamp": self.sim.now, "asset_id": aid, **self._asset_meta(aid),
+                                      "record_type": "condition", "condition_id": cid, "active": on,
+                                      "severity": cond["severity"] if cond else None,
+                                      "state": a.state if a else None,
+                                      "cycle_id": getattr(a, "active_cycle_id", None)})
 
     def on_cycle_finished(self, cycle) -> None:
         for s in self.all_sessions():
@@ -601,20 +728,14 @@ class DatasetCollector:
                 return src[name]
         return None
 
-    def _measurement_units(self, rows_cycles: list) -> dict[str, str]:
-        units: dict[str, str] = {}
-        for c in rows_cycles:
-            for mid, agg in (c.measurements or {}).items():
-                units.setdefault(mid, agg.get("unit") or "")
-        return units
-
     def build(self, sid: str, dataset: str) -> tuple[list[str], list[dict], dict[str, str]]:
         """Return (columns, rows, column units) for one dataset of a session, before column mapping."""
         s = self.get(sid)
         if dataset not in DATASETS:
             raise ValidationError(f"dataset must be one of {list(DATASETS)}")
         if dataset == "sensor":
-            units = {"value": "(see unit column)", "timestamp": "s", "received_at": "s"}
+            units = {"value": "(see unit column)", "raw_value": "(see unit column)", "timestamp": "s",
+                     "received_at": "s"}
             return list(SENSOR_COLUMNS), [dict(r) for r in s.sensor_rows], units
         if dataset == "machine":
             return list(MACHINE_COLUMNS), self._machine_rows(s), {"timestamp": "s", "start_time": "s",
@@ -622,24 +743,41 @@ class DatasetCollector:
         cycles = self._cycles(s)
         if dataset == "cycle":
             return self._cycle_rows(s, cycles)
-        return self._product_rows(s, cycles)
+        products = self._products(s, cycles)
+        if dataset == "product_history":
+            return self._history_rows(s, products)
+        if dataset == "product_attribute":
+            return self._attribute_rows(s, products)
+        return self._product_rows(s, products)
 
     def _machine_rows(self, s: Session) -> list[dict]:
-        rows = [dict(r) for r in s.machine_rows]
+        rows = [{c: r.get(c) for c in MACHINE_COLUMNS} for r in s.machine_rows]
+
+        def in_session(t0: float, t1: float) -> bool:
+            return any(self._overlaps(t0, t1, a, b if b is not None else self.sim.now) for a, b in s.segments)
+
         for aid, intervals in self.sim.operational_history.items():
             if not self._asset_ok(s, aid):
                 continue
+            meta = self._asset_meta(aid)
             for iv in intervals:
                 end = iv.end if iv.end is not None else self.sim.now
-                if not any(self._overlaps(iv.start, end, a, b if b is not None else self.sim.now)
-                           for a, b in s.segments):
+                if not in_session(iv.start, end):
                     continue
                 if not (self._time_ok(s, iv.start) or self._time_ok(s, end)):
                     continue
-                rows.append({c: None for c in MACHINE_COLUMNS} | {
+                rows.append({c: None for c in MACHINE_COLUMNS} | meta | {
                     "timestamp": iv.start, "asset_id": aid, "record_type": "state_interval", "state": iv.state,
                     "reason": iv.reason, "start_time": iv.start, "end_time": iv.end,
                     "duration_s": end - iv.start})
+        for ch in self.sim.config_changes:
+            if ch.asset_id not in self.sim.assets or not self._asset_ok(s, ch.asset_id):
+                continue
+            if not in_session(ch.timestamp, ch.timestamp) or not self._time_ok(s, ch.timestamp):
+                continue
+            rows.append({c: None for c in MACHINE_COLUMNS} | self._asset_meta(ch.asset_id) | {
+                "timestamp": ch.timestamp, "asset_id": ch.asset_id, "record_type": "config_change",
+                "reason": ch.effective, "config_version": ch.version, "parameters": copy.deepcopy(ch.changes)})
         rows.sort(key=lambda r: (r["timestamp"] if r["timestamp"] is not None else 0.0, r["asset_id"]))
         return rows
 
@@ -650,11 +788,13 @@ class DatasetCollector:
     def _cycle_rows(self, s: Session, cycles: list) -> tuple[list[str], list[dict], dict[str, str]]:
         cfg = s.config
         aggs = cfg["aggregations"]
+        cat = self.sim.catalogue
         mids: dict[str, str] = {}
         for c in cycles:
             for mid, agg in (c.measurements or {}).items():
                 if self._measurement_ok(s, c.asset_id, mid, "sensor"):
-                    mids.setdefault(mid, agg.get("unit") or "")
+                    d = cat.measurement(mid)
+                    mids.setdefault(mid, agg.get("unit") or (d.unit if d else ""))
         params = cfg["cycle_parameters"]
         mcols = [f"{mid}_{a}" for mid in sorted(mids) for a in aggs]
         units = {"start_time": "s", "end_time": "s", "duration_s": "s"}
@@ -662,18 +802,26 @@ class DatasetCollector:
             for a in aggs:
                 units[f"{mid}_{a}"] = "" if a == "count" else u
         units.update({"speed_pct": "%", "processing_time_s": "s", "interval_s": "s"})
+        for p in params:
+            d = cat.find("machine-parameters", p)
+            if d is not None and d.unit:
+                units[p] = d.unit
         rows = []
         for c in cycles:
             ind = (c.config_snapshot or {}).get("industrial") or {}
             at = ind.get("asset_type") or {}
-            row = {"cycle_id": c.id, "asset_id": c.asset_id, "kind": c.kind, "recipe_id": c.recipe_id,
-                   "status": c.status, "source": c.source, "external_cycle_id": c.external_cycle_id,
-                   "start_time": c.started_at, "end_time": c.ended_at,
+            a = self.sim.assets.get(c.asset_id)
+            row = {"cycle_id": c.id, "asset_id": c.asset_id, "asset_kind": a.kind if a else c.kind,
+                   "asset_type_id": at.get("id"), "asset_type_version": at.get("version"), "kind": c.kind,
+                   "recipe_id": c.recipe_id, "status": c.status, "source": c.source,
+                   "external_cycle_id": c.external_cycle_id, "start_time": c.started_at, "end_time": c.ended_at,
                    "duration_s": (c.ended_at - c.started_at) if c.ended_at is not None else None,
-                   "lot_number": c.lot_number, "production_order_ids": c.production_order_ids,
-                   "input_quantity": len(c.input_ids), "output_quantity": len(c.output_ids),
-                   "defect_count": c.defect_count, "end_reason": c.end_reason, "config_version": c.config_version,
-                   "asset_type_id": at.get("id"), "asset_type_version": at.get("version"),
+                   "lot_number": c.lot_number,
+                   "production_order_id": c.production_order_ids[0] if c.production_order_ids else None,
+                   "production_order_ids": c.production_order_ids, "input_product_ids": c.input_ids,
+                   "output_product_ids": c.output_ids, "input_quantity": len(c.input_ids),
+                   "output_quantity": len(c.output_ids), "defect_count": c.defect_count,
+                   "end_reason": c.end_reason, "config_version": c.config_version,
                    "working_conditions": ind.get("working_conditions"), "classification": ind.get("classification")}
             for p in params:
                 row[p] = self._param(c, p)
@@ -684,66 +832,160 @@ class DatasetCollector:
             rows.append(row)
         return CYCLE_COLUMNS + params + mcols, rows, units
 
-    def _product_rows(self, s: Session, cycles: list) -> tuple[list[str], list[dict], dict[str, str]]:
-        cfg = s.config
-        types = cfg["product_types"]
-        ccols, crows, cunits = self._cycle_rows(s, cycles)
-        by_cycle = {r["cycle_id"]: r for r in crows}
-        joined = [c for c in ccols if c not in PRODUCT_COLUMNS and c not in
-                  ("kind", "status", "source", "external_cycle_id", "start_time", "end_time", "input_quantity",
-                   "output_quantity", "defect_count", "end_reason", "config_version", "classification")]
-        attr_units: dict[str, str] = {}
-        attr_names: dict[str, None] = {}
-        products = []
+    def _products(self, s: Session, cycles: list) -> list:
+        """Products created by the collected cycles (in cycle order), filtered by product type."""
+        types = s.config["product_types"]
+        out, seen = [], set()
         for c in cycles:
             for pid in c.output_ids:
                 p = self.sim.products.get(pid)
-                if p is None or (types and p.product_type_id not in types):
+                if p is None or pid in seen or (types and p.product_type_id not in types):
                     continue
-                products.append(p)
-                for name, d in self.sim.catalogue.attribute_defs(self.sim, p.product_type_id).items():
-                    attr_units.setdefault(name, d.get("unit") or "")
-                for k in p.attributes:
-                    attr_names.setdefault(k, None)
-        sel_attrs = cfg["attributes"]
-        names = [n for n in attr_names if not sel_attrs or n in sel_attrs]
-        attr_cols = [f"attr_{n}" for n in names]
+                seen.add(pid)
+                out.append(p)
+        return out
+
+    def _attr_names(self, s: Session, products: list) -> tuple[list[str], dict[str, dict]]:
+        """Attribute columns in catalogue/product-type declaration order, then any other recorded attribute."""
+        names: dict[str, None] = {}
+        defs: dict[str, dict] = {}
+        for p in products:
+            for name, d in self.sim.catalogue.attribute_defs(self.sim, p.product_type_id).items():
+                names.setdefault(name, None)
+                defs.setdefault(name, d)
+        for p in products:
+            for k in p.attributes:
+                names.setdefault(k, None)
+        sel = s.config["attributes"]
+        return [n for n in names if not sel or n in sel], defs
+
+    def _product_rows(self, s: Session, products: list) -> tuple[list[str], list[dict], dict[str, str]]:
+        names, defs = self._attr_names(s, products)
+        cat = self.sim.catalogue
         rows = []
         for p in products:
-            crow = by_cycle.get(p.origin_cycle_id, {})
-            row = {"product_id": p.id, "external_id": p.external_id, "product_type_id": p.product_type_id,
-                   "lot_number": p.lot_number, "production_order_ids": p.production_order_ids,
-                   "cycle_id": p.origin_cycle_id, "asset_id": crow.get("asset_id"), "recipe_id": crow.get("recipe_id"),
-                   "production_timestamp": p.production_timestamp, "status": p.status.value,
-                   "is_defective": p.is_defective, "quality_score": p.quality_score, "parent_ids": p.parent_ids,
-                   "working_conditions": crow.get("working_conditions")}
+            c = self.sim.cycles.get(p.origin_cycle_id) if p.origin_cycle_id else None
+            pt = self.sim.product_types.get(p.product_type_id)
+            row = {"product_id": p.id, "external_id": p.external_id, "label": p.label,
+                   "product_type_id": p.product_type_id, "product_type_name": pt.name if pt else None,
+                   "lot_number": p.lot_number,
+                   "production_order_id": p.production_order_ids[0] if p.production_order_ids else None,
+                   "production_order_ids": p.production_order_ids, "cycle_id": p.origin_cycle_id,
+                   "asset_id": c.asset_id if c else None, "recipe_id": c.recipe_id if c else None,
+                   "production_timestamp": p.production_timestamp, "terminal_at": p.terminal_at,
+                   "status": p.status.value, "is_defective": p.is_defective,
+                   "defect_cause": self.sim.defect_cause(p), "quality_score": p.quality_score,
+                   "parent_ids": p.parent_ids, "history_entries": len(p.history)}
             for n in names:
                 row[f"attr_{n}"] = p.attributes.get(n)
                 prov = p.attribute_provenance.get(n)
-                row[f"attr_{n}_source"] = prov.get("source_type") or prov.get("kind") if prov else None
-            for j in joined:
-                if j not in row:
-                    row[f"cycle_{j}"] = crow.get(j)
+                row[f"attr_{n}_source"] = (prov.get("source_type") or prov.get("kind")) if prov else None
+                row[f"attr_{n}_method"] = METHODS.get(prov.get("kind"), prov.get("kind")) if prov else None
             rows.append(row)
-        prov_cols = [f"attr_{n}_source" for n in names]
-        cyc_cols = [f"cycle_{j}" for j in joined if j not in PRODUCT_COLUMNS]
-        units = {"production_timestamp": "s"}
-        units.update({f"attr_{n}": attr_units.get(n, "") for n in names})
-        units.update({f"cycle_{k}": v for k, v in cunits.items()})
-        cols = PRODUCT_COLUMNS + [x for pair in zip(attr_cols, prov_cols) for x in pair] + cyc_cols
+        units = {"production_timestamp": "s", "terminal_at": "s"}
+        for n in names:
+            d = defs.get(n)
+            cd = cat.find("product-attributes", n)
+            units[f"attr_{n}"] = (d or {}).get("unit") or (cd.unit if cd else "")
+        cols = PRODUCT_COLUMNS + [f"attr_{n}{sfx}" for n in names for sfx in ("", "_source", "_method")]
         return cols, rows, units
+
+    def _history_rows(self, s: Session, products: list) -> tuple[list[str], list[dict], dict[str, str]]:
+        inherited = s.config.get("include_inherited_history", False)
+        rows = []
+        for p in products:
+            entries = self.sim.full_history(p.id) if inherited else \
+                [{**h.to_dict(), "inherited": False} for h in sorted(p.history, key=lambda e: (e.timestamp_start, e.seq))]
+            for h in entries:
+                attrs, _machine = split_history_attributes(h.get("attributes"))
+                end = h.get("timestamp_end")
+                rows.append({"product_id": p.id, "product_type_id": p.product_type_id, "entry_id": h["entry_id"],
+                             "seq": h["seq"], "entry_product_id": h["product_id"], "inherited": h["inherited"],
+                             "activity": h["activity"], "activity_name": attrs.pop("activity_name", None),
+                             "activity_type": h["activity_type"], "asset_id": h["activity"],
+                             "cycle_id": h.get("cycle_id"), "production_order_id": h.get("case_id"),
+                             "role": attrs.pop("role", None), "timestamp_start": h["timestamp_start"],
+                             "timestamp_end": end,
+                             "duration_s": (end - h["timestamp_start"]) if end is not None else None,
+                             "attributes": attrs})
+        return list(PRODUCT_HISTORY_COLUMNS), rows, {"timestamp_start": "s", "timestamp_end": "s", "duration_s": "s"}
+
+    def _attribute_rows(self, s: Session, products: list) -> tuple[list[str], list[dict], dict[str, str]]:
+        sel = s.config["attributes"]
+        rows = []
+        for p in products:
+            for a in self.sim.product_attributes(p.id):
+                if sel and a["attribute"] not in sel:
+                    continue
+                prov = a["provenance"] or {}
+                ex = a["explanation"]
+                src = ex.get("source") or {}
+                rows.append({"product_id": p.id, "product_type_id": p.product_type_id, "attribute": a["attribute"],
+                             "attribute_name": a["name"], "value": a["value"], "unit": a["unit"],
+                             "data_type": a["data_type"], "method": ex["method"] if prov else None,
+                             "source_type": prov.get("source_type"), "source_ref": src.get("ref"),
+                             "source_name": src.get("name"), "aggregation": src.get("aggregation"),
+                             "status": prov.get("status"), "asset_id": prov.get("asset_id"),
+                             "cycle_id": prov.get("cycle_id"), "evaluated_at": prov.get("evaluated_at"),
+                             "observation_count": prov.get("observation_count"),
+                             "input_product_ids": prov.get("input_product_ids"), "formula": prov.get("formula"),
+                             "explanation": ex["summary"]})
+        return list(PRODUCT_ATTRIBUTE_COLUMNS), rows, {"value": "(see unit column)", "evaluated_at": "s"}
+
+    def column_metadata(self, dataset: str, cols: list[str], units: dict[str, str]) -> dict[str, dict]:
+        """Per-column metadata (unit, description, catalogue reference) for manifests and the UI."""
+        cat = self.sim.catalogue
+        out: dict[str, dict] = {}
+        for c in cols:
+            meta: dict[str, Any] = {"unit": units.get(c, "")}
+            ref = None
+            if c.startswith("attr_"):
+                base = c[5:]
+                for sfx in ("_source", "_method"):
+                    if base.endswith(sfx) and cat.find("product-attributes", base[:-len(sfx)]):
+                        base, meta["role"] = base[:-len(sfx)], f"attribute {sfx[1:]}"
+                d = cat.find("product-attributes", base)
+                ref = ("product-attributes", d) if d else None
+            elif dataset == "cycle":
+                d = cat.find("machine-parameters", c)
+                if d is not None:
+                    ref = ("machine-parameters", d)
+                elif "_" in c:
+                    mid, agg = c.rsplit("_", 1)
+                    m = cat.measurement(mid) if agg in AGGREGATIONS else None
+                    if m is not None:
+                        ref = (m.KIND, m)
+                        meta["aggregation"] = agg
+            if ref is not None:
+                kind, d = ref
+                meta["catalogue"] = {"kind": kind, "id": d.id, "name": d.name}
+                meta["description"] = d.description
+            elif c in COLUMN_DOCS:
+                meta["description"] = COLUMN_DOCS[c]
+            if c in TIME_COLUMNS:
+                meta["time"] = "simulation seconds"
+            out[c] = meta
+        return out
 
     # ------------------------------------------------------------------ shaping & export
     def table(self, sid: str, dataset: str) -> tuple[list[str], list[dict], dict[str, str]]:
         """Columns/rows after column selection, renaming and missing-value handling."""
+        cols, rows, units, _ = self._table(sid, dataset)
+        return cols, rows, units
+
+    def _table(self, sid: str, dataset: str) -> tuple[list[str], list[dict], dict[str, str], dict[str, dict]]:
         s = self.get(sid)
         cols, rows, units = self.build(sid, dataset)
-        spec = s.config["columns"][dataset]
+        spec = s.config["columns"].get(dataset) or {"select": [], "rename": {}}
         if spec["select"]:
-            unknown = [c for c in spec["select"] if c not in cols]
+            select = list(spec["select"])
+            if dataset == "product":
+                # machine context columns removed from the product dataset: skip them in older configs
+                select = [c for c in select if c in cols or not _legacy_product_column(c)]
+            unknown = [c for c in select if c not in cols]
             if unknown:
                 raise ValidationError(f"columns.{dataset}.select references unknown column(s) {unknown}")
-            cols = list(spec["select"])
+            cols = select
         miss = s.config["missing"]
         out_rows = []
         for r in rows:
@@ -759,12 +1001,14 @@ class DatasetCollector:
             raise ValidationError(f"columns.{dataset}.rename produces duplicate column names")
         out_rows = [{ren.get(c, c): v for c, v in r.items()} for r in out_rows]
         out_units = {ren.get(c, c): units[c] for c in cols if c in units}
-        return final_cols, out_rows, out_units
+        meta = self.column_metadata(dataset, cols, units)
+        return final_cols, out_rows, out_units, {ren.get(c, c): meta[c] for c in cols}
 
     def preview(self, sid: str, dataset: str, limit: int = 50) -> dict:
-        cols, rows, units = self.table(sid, dataset)
-        return {"session_id": sid, "dataset": dataset, "columns": cols, "units": units, "total_rows": len(rows),
-                "rows": rows[-max(0, min(int(limit), 1000)):] if limit else []}
+        cols, rows, units, meta = self._table(sid, dataset)
+        return {"session_id": sid, "dataset": dataset, "scope": SCOPES[dataset],
+                "description": DESCRIPTIONS[dataset], "columns": cols, "units": units, "column_metadata": meta,
+                "total_rows": len(rows), "rows": rows[-max(0, min(int(limit), 1000)):] if limit else []}
 
     def export(self, sid: str, dataset: str, fmt: str | None = None) -> tuple[bytes, str, str]:
         s = self.get(sid)
@@ -779,21 +1023,30 @@ class DatasetCollector:
     def manifest(self, sid: str, datasets: list[str]) -> dict:
         s = self.get(sid)
         tables = {}
+        renames: dict[str, dict] = {}
         for d in datasets:
-            cols, rows, units = self.table(sid, d)
-            tables[d] = {"columns": cols, "units": units, "rows": len(rows)}
+            cols, rows, units, meta = self._table(sid, d)
+            ren = (s.config["columns"].get(d) or {}).get("rename") or {}
+            renames[d] = ren
+            tables[d] = {"scope": SCOPES[d], "description": DESCRIPTIONS[d],
+                         "key": [ren.get(k, k) for k in KEYS[d]], "columns": cols, "units": units,
+                         "column_metadata": meta, "rows": len(rows)}
+        rels = []
+        for a, b in RELATIONSHIPS:
+            da, ca = a.split(".", 1)
+            db, cb = b.split(".", 1)
+            if da in tables and db in tables:
+                rels.append({"from": f"{da}.{renames[da].get(ca, ca)}", "to": f"{db}.{renames[db].get(cb, cb)}"})
         return {"session": {k: v for k, v in s.summary().items() if k != "config"}, "config": s.config,
                 "generated_at_sim_time": self.sim.now, "seed": self.sim.seed, "datasets": tables,
-                "relationships": [
-                    {"from": "sensor.cycle_id", "to": "cycle.cycle_id"},
-                    {"from": "sensor.asset_id", "to": "cycle.asset_id"},
-                    {"from": "product.cycle_id", "to": "cycle.cycle_id"},
-                    {"from": "product.production_order_ids", "to": "cycle.production_order_ids"},
-                    {"from": "machine.asset_id", "to": "cycle.asset_id"}],
-                "notes": ["timestamps are simulation seconds; source_timestamp holds external ISO timestamps",
+                "relationships": rels, "conventions": CONVENTIONS,
+                "notes": ["product datasets never contain machine measurements; join cycle_id/asset_id to the "
+                          "machine datasets (cycle, sensor, machine) for machine context",
+                          "timestamps are simulation seconds; source_timestamp holds external ISO timestamps",
                           "sensor.row_type distinguishes raw observations from periodic samples",
                           "cycle aggregate columns are named <measurement>_<aggregation>",
-                          "product attr_<name>_source records attribute provenance"]}
+                          "product attr_<name>_source / attr_<name>_method record attribute provenance; "
+                          "product_attribute holds the full provenance per attribute"]}
 
     def bundle(self, sid: str, datasets: list[str] | None = None, fmt: str | None = None) -> tuple[bytes, str]:
         s = self.get(sid)
@@ -813,7 +1066,9 @@ class DatasetCollector:
     def summary(self) -> dict:
         return {"continuous": self.continuous.summary(),
                 "sessions": [s.summary() for s in self.sessions.values()],
-                "datasets": list(DATASETS), "formats": sorted(EXPORTERS), "aggregations": list(AGGREGATIONS)}
+                "datasets": list(DATASETS), "scopes": dict(SCOPES), "descriptions": dict(DESCRIPTIONS),
+                "base_columns": {d: list(c) for d, c in BASE_COLUMNS.items()},
+                "formats": sorted(EXPORTERS), "aggregations": list(AGGREGATIONS)}
 
     def to_scenario(self) -> dict:
         out = {"continuous": {"config": copy.deepcopy(self.continuous.config),
@@ -884,4 +1139,5 @@ def register_exporter(name: str, write: Callable[[list[str], list[dict], str], b
     EXPORTERS[name] = {"write": write, "ext": ext, "mime": mime}
 
 
-__all__ = ["DatasetCollector", "normalize_config", "default_config", "EXPORTERS", "register_exporter", "DATASETS"]
+__all__ = ["DatasetCollector", "normalize_config", "default_config", "EXPORTERS", "register_exporter", "DATASETS",
+           "PRODUCT_DATASETS", "MACHINE_DATASETS", "SCOPES"]

@@ -560,13 +560,64 @@ class Simulation:
 
     def lineage_tree(self, product_id: str, depth: int = 6) -> dict:
         p = self.get_product(product_id)
+        c = self.cycles.get(p.origin_cycle_id) if p.origin_cycle_id else None
         node = {"id": p.id, "label": p.label, "product_type_id": p.product_type_id,
-                "is_defective": p.is_defective, "origin_cycle_id": p.origin_cycle_id, "parents": []}
+                "is_defective": p.is_defective, "origin_cycle_id": p.origin_cycle_id,
+                "origin_asset_id": c.asset_id if c else None, "recipe_id": c.recipe_id if c else None,
+                "status": p.status.value, "lot_number": p.lot_number, "quality_score": p.quality_score,
+                "production_timestamp": p.production_timestamp, "parents": []}
         if depth > 0:
             node["parents"] = [self.lineage_tree(pid, depth - 1) for pid in p.parent_ids]
         elif p.parent_ids:
             node["truncated"] = True
         return node
+
+    @staticmethod
+    def defect_cause(p: Product) -> str | None:
+        """Cause recorded by the activity that marked the product defective (latest wins)."""
+        if not p.is_defective:
+            return None
+        for h in reversed(p.history):
+            cause = h.attributes.get("defect_cause")
+            if cause:
+                return cause
+        return None
+
+    def product_attributes(self, product_id: str) -> list[dict]:
+        """Recorded attributes of a product with catalogue metadata and explained provenance.
+
+        Attributes declared on the product type come first (declaration order) followed by any other
+        recorded attribute (e.g. undeclared values from older scenarios).
+        """
+        from .industrial.provenance import explain
+        p = self.get_product(product_id)
+        defs = self.catalogue.attribute_defs(self, p.product_type_id)
+        out = []
+        for name in list(defs) + [k for k in p.attributes if k not in defs]:
+            d = defs.get(name)
+            cd = self.catalogue.find("product-attributes", name)
+            prov = p.attribute_provenance.get(name)
+            out.append({
+                "attribute": name, "name": (d or {}).get("label") or (cd.name if cd else name),
+                "value": copy.deepcopy(p.attributes.get(name)), "recorded": name in p.attributes,
+                "unit": (d or {}).get("unit") or (cd.unit if cd else ""),
+                "data_type": (d or {}).get("type") or (cd.data_type if cd else None),
+                "description": (d or {}).get("description") or (cd.description if cd else ""),
+                "required": bool((d or {}).get("required")), "declared": d is not None,
+                "in_catalogue": cd is not None,
+                "provenance": copy.deepcopy(prov), "explanation": explain(name, prov, self.catalogue)})
+        return out
+
+    def product_history(self, product_id: str) -> list[dict]:
+        """Chronological product history; machine context of each activity is kept separate."""
+        from .industrial.provenance import split_history_attributes
+        out = []
+        for h in self.full_history(product_id):
+            attrs, machine = split_history_attributes(h.get("attributes"))
+            end = h.get("timestamp_end")
+            out.append({**h, "attributes": attrs, "machine_context": machine,
+                        "duration_s": (end - h["timestamp_start"]) if end is not None else None})
+        return out
 
     def product_record(self, product_id: str) -> dict:
         """DPP-like structured digital record."""
@@ -588,14 +639,16 @@ class Simulation:
                          if p.product_type_id in self.product_types else None,
                          "lot_number": p.lot_number, "production_timestamp": p.production_timestamp},
             "current_state": {"status": p.status.value, "location": p.location.to_dict() if p.location else None,
-                              "is_defective": p.is_defective, "quality_score": p.quality_score,
+                              "is_defective": p.is_defective, "defect_cause": self.defect_cause(p),
+                              "quality_score": p.quality_score,
                               "measurements": dict(p.measurements), "terminal_at": p.terminal_at},
             "provenance": {"parent_product_ids": list(p.parent_ids), "ancestor_product_ids": ancestors,
                            "child_product_ids": list(self.children.get(p.id, [])),
                            "production_order_ids": list(p.production_order_ids),
                            "upstream_production_order_ids": upstream_orders,
                            "origin_cycle_id": p.origin_cycle_id, "operations": transformation_cycles},
-            "history": self.full_history(product_id),
+            "history": self.product_history(product_id),
+            "attributes": self.product_attributes(product_id),
             "additional_attributes": dict(p.attributes),
             "attribute_provenance": copy.deepcopy(p.attribute_provenance),
             "external_id": p.external_id,

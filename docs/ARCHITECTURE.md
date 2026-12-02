@@ -31,7 +31,8 @@ flowchart LR
 | `industrial/measurements.py` | `Observation`, bounded measurement store, latest values and per-cycle aggregates |
 | `industrial/ingestion.py` | Canonical external envelope, validation, deduplication, late/out-of-order handling, reconciliation |
 | `industrial/mqtt.py` | MQTT subscriber feeding the ingestion layer (injectable client factory) |
-| `industrial/datasets.py` | Continuous collector, collection sessions, dataset materialisation and CSV/JSONL/ZIP exporters |
+| `industrial/datasets.py` | Continuous collector, collection sessions, product and machine dataset materialisation and CSV/JSONL/ZIP exporters |
+| `industrial/provenance.py` | Human-readable explanation of attribute provenance (source, method, evaluation time) and split of history attributes into product vs machine context |
 | `industrial/units.py` | Unit conversion table used for ingested measurements |
 | `web/app.js` | Canvas editor (nodes, conveyors, collision-free labels), toolbar and scenario files, inspector section registry, tabs |
 | `web/forms.js` | Declarative form builder (fields, row widgets, previews) and form dialogs |
@@ -292,6 +293,15 @@ one generic entity:
   `offset` and an `on_missing` policy.
 * Mappings are snapshotted at cycle start and resolved at completion. Every value records its provenance,
   which the DPP exposes.
+* `industrial/provenance.py` turns a provenance entry into an explanation: the populated attribute, the
+  source (sensor/composite measurement, parameter, input attribute … with catalogue name and unit), the
+  method (`copied`, `aggregated`, `calculated`, `inherited`, `constant`, `default`, `external`,
+  `not populated`) and when it was evaluated (end of cycle X on asset Y, external event, optional
+  `when` condition). `GET /api/products/{id}` returns it per attribute in `attributes[].explanation`;
+  the `product_attribute` dataset exports the same fields.
+* The DPP `history` is chronological. Each entry's `attributes` hold product-level activity data; the
+  machine's state during the activity (readings, speed, working conditions …) is split into
+  `machine_context` so product history stays distinct from machine operational history.
 
 ### External synchronisation
 
@@ -324,13 +334,31 @@ one generic entity:
   * Sessions have a lifecycle (`created`, `scheduled`, `running`, `paused`, `stopped`, `completed`) and
     start/end conditions (time, duration, cycle or product count).
   * Each session records the time segments it was running.
-* There are four datasets, which join on `asset_id`, `cycle_id`, `product_id` and `production_order_ids`:
-  `sensor`, `cycle`, `product` and `machine`.
+* There are six datasets in two independent groups. Product datasets never contain machine
+  measurements and machine datasets never contain product attributes; they relate only through the
+  stable identifiers `product_id`, `asset_id`, `cycle_id` and `production_order_id`.
+
+  | Scope | Dataset | One row per | Content |
+  |---|---|---|---|
+  | product | `product` | product | identity and type, lot, production order(s), origin cycle/asset/recipe, status, quality score, defect flag and cause, parents, `attr_<id>` with `_source`/`_method` |
+  | product | `product_history` | history entry (activity) | chronological activities of the product with product-level activity attributes (role, recipe, result, defect …); machine context (readings, speed, working conditions) is dropped. `include_inherited_history` adds entries inherited from input products |
+  | product | `product_attribute` | product × attribute | long format: value, catalogue name/unit/type, provenance (method, source type/ref, aggregation, observation count, input products, evaluated at, cycle, asset, status, explanation) |
+  | machine | `sensor` | observation or periodic sample | sensor and composite measurements (long format), quality, source, message id |
+  | machine | `cycle` | production cycle | asset identity/type, recipe, order, timestamps, duration, input/output product ids, parameter snapshot, `<measurement>_<aggregation>` |
+  | machine | `machine` | machine record | asset identity/type, states and intervals, working-condition transitions, configuration changes, parameter snapshots at session start/stop, `config_version` |
+
   * Raw observations and machine records are captured live, with row caps.
   * Cycle and product rows are **materialised at export time** from the engine's authoritative records,
     so later product updates show up and retried events can't create duplicate rows.
+  * Column names, units and descriptions come from the data catalogue. Previews and the manifest carry
+    `column_metadata` per column (catalogue kind/id/name, unit, aggregation, description).
+  * Conventions (also in `CONVENTIONS` and the manifest): time columns are simulation seconds; missing
+    values follow `missing.policy` (`empty`, `null`, `fill`, `drop_row`); lists are joined with `;` and
+    objects are sorted-key JSON; repeated measurements stay one row each in `sensor` (deduplicated by
+    message id) and are aggregated only in `cycle`; product rows hold no machine aggregates.
 * Exporters are registered in `EXPORTERS`: CSV is the reference format and JSONL is a second example.
-  ZIP bundles add a manifest.
+  ZIP bundles add a manifest with per-dataset scope, key, columns, units, column metadata, the
+  relationships between the exported datasets and the conventions.
 * Dataset definitions, along with asset types, bindings and sync settings, are part of the scenario JSON.
   Scenario C (`scenarios/scenario_c_industrial_furnaces.json`) is a complete example. Its two typed
   furnaces have a simulated and a hybrid instance, attribute mappings and a ready-to-start dataset

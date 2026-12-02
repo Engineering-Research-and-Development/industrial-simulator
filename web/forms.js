@@ -180,7 +180,15 @@ const WIDGETS = {
         if (s.aggs) agg.value = s.aggs.includes(m.aggregation) ? m.aggregation : s.aggs[0];
       };
       src.addEventListener("change", sync); sync();
-      return { cells: [attr, src, ref, agg, h("span", { class: "x", title: "value × scale + offset" }, "×", scale, "+", offset), miss], get: () => {
+      const explain = h("div", { class: "map-explain hint" });
+      const owner = f.owner || "this asset";
+      const refresh = () => (explain.textContent = mappingExplanation(ctx, {
+        attribute: attr.value.trim(), source: src.value, ref: ref.value.trim(), aggregation: agg.value,
+        scale: Number(scale.value || 1), offset: Number(offset.value || 0), on_missing: miss.value, when: m.when,
+        input_slot: m.input_slot, input_product_type_id: m.input_product_type_id }, owner));
+      for (const el of [attr, src, ref, agg, scale, offset, miss]) { el.addEventListener("input", refresh); el.addEventListener("change", refresh); }
+      refresh();
+      return { cells: [attr, src, ref, agg, h("span", { class: "x", title: "value × scale + offset" }, "×", scale, "+", offset), miss, explain], get: () => {
         const out = { attribute: attr.value.trim(), source: src.value, scale: Number(scale.value || 1),
           offset: Number(offset.value || 0), on_missing: miss.value };
         for (const k of ["when", "default", "label", "input_slot", "input_product_type_id", "weight_attribute"]) if (m[k] !== undefined) out[k] = m[k];
@@ -219,6 +227,44 @@ const MAPPING_SOURCES = {
 const MAPPING_REF_LISTS = { cycle: "dl-cycle-fields", parameter: "dl-cat-params", measurement: "dl-cat-meas", input: "dl-cat-attrs" };
 const MAPPING_CYCLE_FIELDS = ["cycle_id", "lot_number", "started_at", "ended_at", "duration_s", "asset_id", "asset_name",
   "recipe_id", "source", "external_cycle_id"];
+// Plain-language explanation of one attribute mapping (mirrors simulator/industrial/provenance.py).
+const MAPPING_COPY_AGGS = new Set(["final", "latest", "initial"]);
+function catDef(ctx, which, id) { return id ? catDefs(ctx, which).find((d) => d.id === id) : null; }
+function catName(ctx, whiches, id) {
+  for (const w of [].concat(whiches)) { const d = catDef(ctx, w, id); if (d) return `'${d.name}'${d.unit ? ` [${d.unit}]` : ""}`; }
+  return id ? `'${id}'` : "(not set)";
+}
+function mappingExplanation(ctx, m, owner = "this asset") {
+  const target = m.attribute ? `Populates ${catName(ctx, "attribute", m.attribute)}` : "Populates (choose an attribute)";
+  const r = m.ref;
+  let source, method;
+  switch (m.source) {
+    case "constant": source = `the constant value ${r || "(empty)"}`; method = "constant"; break;
+    case "parameter": source = `machine parameter ${catName(ctx, "parameter", r)} of ${owner}`; method = "copied"; break;
+    case "measurement": {
+      source = `${catDef(ctx, "composite", r) ? "composite measurement" : "sensor measurement"} ${catName(ctx, ["sensor", "composite"], r)} of ${owner}`;
+      if (MAPPING_COPY_AGGS.has(m.aggregation)) { method = "copied"; source += ` (${m.aggregation} value of the cycle)`; }
+      else { method = "aggregated"; source += ` (${m.aggregation} over the cycle's observations)`; }
+      break;
+    }
+    case "feature": source = `cycle feature '${r || "?"}' of ${owner}`; method = "copied"; break;
+    case "condition": source = `working condition '${r || "?"}' of ${owner} (true while active)`; method = "copied"; break;
+    case "order": source = `field '${r || "?"}' of the production order`; method = "copied"; break;
+    case "cycle": source = `field '${r || "?"}' of the production cycle`; method = "copied"; break;
+    case "expression": source = `the expression ${r || "(empty)"}`; method = "calculated"; break;
+    case "input": {
+      const filt = [m.input_slot !== undefined && m.input_slot !== null ? `slot ${m.input_slot}` : "",
+        m.input_product_type_id ? `type ${m.input_product_type_id}` : ""].filter(Boolean).join(", ");
+      source = `attribute ${catName(ctx, "attribute", r)} of the consumed input product(s)${filt ? ` (${filt})` : ""}, combined with '${m.aggregation}'`;
+      method = "inherited"; break;
+    }
+    default: source = "unknown source"; method = "unknown";
+  }
+  const tf = (m.scale !== 1 || m.offset !== 0) ? `, then × ${m.scale} + ${m.offset}` : "";
+  const when = `Evaluated at the end of each production cycle, when the product is created${m.when ? `, only if ${m.when}` : ""}`;
+  const miss = { default: "uses the default", skip: "leaves the attribute unchanged", null: "stores an empty value" }[m.on_missing] || "";
+  return `${target} · ${method.toUpperCase()} from ${source}${tf}. ${when}.${miss ? ` If the source has no value the mapping ${miss}.` : ""}`;
+}
 
 function rowsWidget(items, makeRow, { max = Infinity, min = 0, addLabel = "+ Add", collect, empty, minRows = 0 } = {}) {
   const list = h("div", { class: "rows" });
