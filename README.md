@@ -26,8 +26,15 @@ and the built-in scenario loaded at start-up.
 
 On Linux or macOS, use `.venv/bin/python` instead.
 
-`python -m simulator --checkpoint-dir DIR` stores checkpoints in a different directory. Every option
-also reads an environment variable: `SIM_HOST`, `SIM_PORT`, `SIM_SCENARIO` and `SIM_CHECKPOINT_DIR`.
+`python -m simulator --data-dir DIR` keeps all persistent files below `DIR` (`DIR/scenarios`,
+`DIR/checkpoints`, `DIR/runs`); the built-in scenarios are copied there on first start. Without it,
+scenario files are read from and written to `scenarios/`, checkpoints to `checkpoints/` and runs to
+`runs/` in the repository. `--scenario-dir`, `--checkpoint-dir` and `--run-dir` override single
+directories. `--resume-run ID` (or `autosave`) restores a saved run at start-up, and the current run is
+saved as `autosave-<scenario>` on a graceful shutdown (`--no-autosave` disables it). Every option also
+reads an environment variable: `SIM_HOST`, `SIM_PORT`, `SIM_SCENARIO`, `SIM_DATA_DIR`,
+`SIM_SCENARIO_DIR`, `SIM_CHECKPOINT_DIR`, `SIM_RUN_DIR`, `SIM_RESUME_RUN` and `SIM_AUTOSAVE`.
+`GET /api/storage` shows the resolved directories and whether they are writable.
 
 ## Docker
 
@@ -38,10 +45,19 @@ docker compose --profile mqtt up --build       # also starts a Mosquitto broker
 
 * The image (`Dockerfile`, based on `python:3.12-slim`) runs as a non-root user and has a health check
   on `/api/sim`.
-* Checkpoints persist in the `sim-data` volume (`/data/checkpoints`).
+* Scenarios, checkpoints and saved runs persist in the `sim-data` volume mounted at `/data`
+  (`SIM_DATA_DIR`), named `industrial-simulator_sim-data` (override with `SIM_VOLUME`). It survives
+  restarts, `docker compose down`, image rebuilds and redeploys; only `docker compose down -v` removes
+  it. The built-in scenarios ship read-only in `/app/scenarios` and are copied into `/data/scenarios`
+  once; your edits and deletions are kept. On `docker compose stop`/`down` the current run is
+  autosaved; set `SIM_RESUME_RUN=autosave` to resume it at the next start.
+* Bind mounts (`-v ./data:/data`) must be writable by uid 10001: `sudo chown -R 10001 ./data`, or build
+  with `--build-arg SIM_UID=$(id -u) --build-arg SIM_GID=$(id -g)`. Otherwise saves fail with
+  `503 StoragePermissionError` and a hint, and the problem is logged at start-up.
 * Compose variables:
   * `SIM_PUBLISH_PORT`: host port (default 8000).
-  * `SIM_SCENARIO`: scenario loaded at start-up.
+  * `SIM_SCENARIO`: scenario loaded at start-up (any file in `/data/scenarios`).
+  * `SIM_AUTOSAVE` (default `true`), `SIM_RESUME_RUN` (run id or `autosave`), `SIM_VOLUME`.
   * `SIM_EXTRAS`: broker client libraries baked into the image (default `paho-mqtt`; for example
     `"paho-mqtt kafka-python pulsar-client"`).
 * With the `mqtt` profile, enable the integration with
@@ -58,7 +74,7 @@ docker run -p 8000:8000 -v sim-data:/data industrial-sim
 
 | Action | How |
 |---|---|
-| Load a scenario | Toolbar select (every file in `scenarios/`) → **Load**. The current scenario name and file are shown on the left of the toolbar |
+| Load a scenario | Toolbar select (every file in the scenario directory; invalid files are marked ⚠) → **Load**. **Delete** removes the selected file after confirmation (optionally with its saved runs). The current scenario name and file are shown on the left of the toolbar |
 | New scenario | **New…** asks for a name, file name, description and seed, then creates `scenarios/<file>.json` with an empty plant. Product types, recipes, production orders and asset types are kept (both can be unticked) |
 | Save / rename | **Save** writes the current plant to its scenario file; **Save as…** writes a new file and switches to it; **Rename…** changes the display name and/or file name. Existing files are never overwritten silently |
 | Run | **Start** / **Pause** / **Resume** / **Stop** / **Reset**. **Step** advances N simulated seconds while paused |
@@ -76,7 +92,7 @@ docker run -p 8000:8000 -v sim-data:/data industrial-sim
 | Industrial profile | Inspector section of every asset: bound asset type (bind, detach, update to the latest version with a preview), live measurements, parameters, sensors, composites, conditions and behaviors with origin badges (*template*, *override*, *local*) and **Override** / **Reset** buttons, local definitions (JSON), an expression tester, a synchronisation summary with **Edit…** (modal) and the last evaluated features |
 | Types | Asset-type cards: create/edit with a form (name, ID, asset class, description, template config, parameters, sensors) or as JSON (**Edit as JSON…**, with expression tester, for composites, conditions and behaviors); every save is a new version. Duplicate, delete, **Deploy** a bound instance, and update outdated instances after a preview. Every asset class has a default type (`default-producer`, `default-transformer`, …) that new assets are bound to automatically |
 | Datasets | Continuous collector and collection sessions: create/edit (datasets, assets, measurements, product types, attributes, aggregations, sampling, start/end conditions, missing-value policy, format), start/pause/resume/stop/clear, preview tables, per-dataset export, ZIP bundle with manifest |
-| Save state | **Export JSON** / **Import JSON** (scenario definition); **Save ckpt** / **Restore ckpt** (full runtime state) |
+| Save state | **Export JSON** / **Import JSON** (scenario definition); **Save ckpt** / **Restore ckpt** (full runtime state); **Save run** / **Restore run** / **Delete run** (full runtime state with its scenario and metrics, listed per run in persistent storage) |
 
 Conveyor items are drawn at their real position; defective items are red. Port and conveyor labels are
 placed so that they do not overlap nodes or each other (long port labels are shortened with "…").
@@ -126,8 +142,10 @@ When a broker adapter is enabled, the device publishes on `<topic_prefix>.machin
 | Network | `GET/POST /api/assets`, `POST /api/connections`, `GET/DELETE /api/assets/{id}`, `PATCH /api/assets/{id}/config`, `POST /api/assets/{id}/rename`, `PUT /api/assets/{id}/position`, `POST /api/assets/{id}/commands` |
 | History | `GET /api/assets/{id}/stats`, `/operational-history`, `/products`; `GET /api/config-changes`; `GET /api/events?since_seq=&event_type=&asset_id=` |
 | Traceability | `GET /api/products?…`, `GET /api/products/{id}` (DPP), `GET /api/products/{id}/history`, `GET /api/cycles`, `GET /api/cycles/{id}` |
-| Persistence | `GET/POST /api/scenario`, `GET /api/scenarios`, `POST /api/scenarios/{id}/load`, `GET/POST /api/checkpoints`, `POST /api/checkpoints/{name}/restore` |
-| Scenario files | `GET /api/scenarios/current` (`{id, name, description, saved}`), `POST /api/scenarios` (new empty plant in a new file: `{name, id?, description?, seed?, keep_catalog?, keep_asset_types?}`; 409 if the file exists), `PUT /api/scenarios/{id}?overwrite=` (save the current plant), `POST /api/scenarios/{id}/rename` (`{new_id?, name?}`) |
+| Persistence | `GET/POST /api/scenario`, `GET /api/scenarios`, `POST /api/scenarios/{id}/load`, `GET/POST /api/checkpoints`, `POST /api/checkpoints/{name}/restore`, `DELETE /api/checkpoints/{name}`, `GET /api/storage` (directories and writability) |
+| Scenario files | `GET /api/scenarios/current` (`{id, name, description, saved}`), `POST /api/scenarios` (new empty plant in a new file: `{name, id?, description?, seed?, keep_catalog?, keep_asset_types?}`; 409 if the file exists), `PUT /api/scenarios/{id}?overwrite=` (save the current plant), `POST /api/scenarios/{id}/rename` (`{new_id?, name?}`), `DELETE /api/scenarios/{id}?delete_runs=` |
+| Saved runs | `GET /api/runs?scenario_id=`, `POST /api/runs` (`{id?, name?, overwrite?}`, 409 if the run exists), `GET/DELETE /api/runs/{id}`, `GET /api/runs/{id}/scenario`, `GET /api/runs/{id}/metrics`, `POST /api/runs/{id}/restore` |
+| Errors | JSON `{error, detail, hint?}`: 404 unknown file, 409 conflict, 422 invalid/corrupt file, 503 `StoragePermissionError`, 507 `StorageFullError`, 500 `StorageError`/`InternalError` |
 | Integration | `GET/POST /api/integration`, `GET /api/integration/messages` |
 | Asset types | `GET/POST /api/asset-types`, `GET/PUT/DELETE /api/asset-types/{id}`, `POST /api/asset-types/{id}/duplicate`, `/deploy`, `/sync?dry_run=` |
 | Industrial profile | `GET /api/assets/{id}/industrial`, `PUT /api/assets/{id}/parameters`, `PUT/DELETE /api/assets/{id}/overrides/{section}/{key}`, `PUT /api/assets/{id}/local`, `POST /api/assets/{id}/bind`, `/unbind`, `/sync-type?dry_run=`, `GET /api/assets/{id}/measurements`, `/conditions`, `GET /api/conditions/log`, `POST /api/expressions/validate`, `GET /api/units` |
@@ -207,6 +225,8 @@ There are 125 tests covering:
 * the industrial REST API and the furnace example scenario (scenario C)
 * scenario files: new empty plant that keeps the catalogues, save, save as, rename, conflicts, and
   default asset types bound to new assets
+* persistence: storage configuration and seeding, scenario delete, invalid files, saved runs, survival
+  across a service restart with autosave, and explicit errors for permission and disk-full failures
 
 ## Benchmark
 

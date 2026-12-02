@@ -5,6 +5,8 @@
 **/*.pyc
 .pytest_cache
 checkpoints
+runs
+data
 tests
 benchmarks
 docs

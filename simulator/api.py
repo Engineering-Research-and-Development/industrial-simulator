@@ -8,6 +8,7 @@ translates engine errors into HTTP status codes.
 from __future__ import annotations
 
 import itertools
+import logging
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,17 +20,20 @@ from fastapi.staticfiles import StaticFiles
 
 from .controller import SimulationController
 from .engine import Simulation
-from .errors import ConflictError, NotFoundError, SimulatorError, ValidationError
+from .errors import ConflictError, NotFoundError, SimulatorError, StorageError, ValidationError
 from .industrial.asset_types import TYPE_KINDS
 from .industrial.datasets import DATASETS
 from .industrial.ingestion import ingest
 from .industrial.mqtt import MqttIngestor
 from .industrial.units import known_units
 from .integration import IntegrationBridge, create_publisher
-from .scenario import (export_scenario, list_builtin_scenarios, list_checkpoints, load_checkpoint, load_scenario,
-                       new_scenario, read_builtin_scenario, rename_scenario_file, save_checkpoint, scenario_exists,
-                       write_scenario)
+from .scenario import (delete_checkpoint, delete_scenario, export_scenario, list_builtin_scenarios, list_checkpoints,
+                       load_checkpoint, load_scenario, new_scenario, read_builtin_scenario, rename_scenario_file,
+                       save_checkpoint, scenario_exists, write_scenario)
+from .runs import default_run_id, delete_run, list_runs, load_run, read_run_file, read_run_meta, save_run
+from .storage import StorageConfig
 
+log = logging.getLogger("simulator.api")
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 
@@ -38,13 +42,17 @@ class SimulationService:
 
     def __init__(self, sim: Simulation | None = None, *, checkpoint_dir: Path | None = None,
                  background: bool = True, mqtt_client_factory=None, scenario_dir: Path | None = None,
-                 scenario_id: str | None = None) -> None:
+                 scenario_id: str | None = None, run_dir: Path | None = None, storage: StorageConfig | None = None,
+                 autosave: bool = False) -> None:
         self.controller = SimulationController(sim or Simulation(seed=42))
         self.sim.industrial.ensure_default_types()
         self.bridge: IntegrationBridge | None = None
-        self.checkpoint_dir = checkpoint_dir
-        self.scenario_dir = scenario_dir
+        self.storage = storage
+        self.checkpoint_dir = checkpoint_dir or (storage.checkpoint_dir if storage else None)
+        self.scenario_dir = scenario_dir or (storage.scenario_dir if storage else None)
+        self.run_dir = run_dir or (storage.run_dir if storage else None)
         self.scenario_id = scenario_id  # scenario file backing the current plant (None = unsaved)
+        self.autosave = autosave  # save the current run when the server shuts down
         self.background = background
         self._metric_seq = itertools.count(1)
         self._last_metrics_wall = 0.0
@@ -100,8 +108,32 @@ class SimulationService:
             self.bridge.stop()
             self.bridge = None
 
+    def save_run(self, run_id: str | None = None, *, name: str | None = None, overwrite: bool = False,
+                 prefix: str = "") -> dict:
+        """Persist the current run (state, scenario and metrics). Call with the controller lock held."""
+        if self.controller.status == "running":
+            self.controller.tick()
+        rid = run_id or default_run_id(self.scenario_id, self.run_dir, prefix)
+        return save_run(self.sim, rid, self.run_dir, scenario_id=self.scenario_id, status=self.controller.status,
+                        name=name, overwrite=overwrite)
+
+    def autosave_run(self) -> dict | None:
+        """Save the current run as ``autosave-<scenario>`` (replacing the previous autosave) if it has started."""
+        if not self.autosave or not self.sim.started:
+            return None
+        try:
+            with self.controller.lock:
+                rid = f"autosave-{self.scenario_id or 'unsaved'}"[:64]
+                meta = self.save_run(rid, name=f"Autosave ({self.sim.name})", overwrite=True)
+            log.info("autosaved run '%s' at sim time %.1fs", rid, meta["sim_time"])
+            return meta
+        except Exception as exc:  # never block shutdown
+            log.error("autosave failed: %s%s", exc, f" – {exc.hint}" if getattr(exc, "hint", "") else "")
+            return None
+
     def shutdown(self) -> None:
         self.controller.stop_background()
+        self.autosave_run()
         self.disable_integration()
         self.mqtt.stop()
 
@@ -136,7 +168,19 @@ def create_app(service: SimulationService | None = None) -> FastAPI:
 
     @app.exception_handler(SimulatorError)
     async def _sim_error(_: Request, exc: SimulatorError):
-        return JSONResponse(status_code=exc.status_code, content={"error": type(exc).__name__, "detail": str(exc)})
+        content = {"error": type(exc).__name__, "detail": str(exc) or type(exc).__name__}
+        if isinstance(exc, StorageError):
+            log.error("storage error: %s (%s)", exc, exc.hint)
+            if exc.hint:
+                content["hint"] = exc.hint
+        return JSONResponse(status_code=exc.status_code, content=content)
+
+    @app.exception_handler(Exception)
+    async def _unexpected_error(request: Request, exc: Exception):
+        log.exception("unhandled error on %s %s", request.method, request.url.path)
+        return JSONResponse(status_code=500, content={
+            "error": "InternalError", "detail": f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__,
+            "hint": "unexpected server error; see the server log for the traceback"})
 
     def body_dict(payload: Any) -> dict:
         if not isinstance(payload, dict):
@@ -495,15 +539,26 @@ def create_app(service: SimulationService | None = None) -> FastAPI:
             raise ValidationError("scenario name must be a non-empty string")
         with lock:
             doc = read_builtin_scenario(scenario_id, svc.scenario_dir)
-            rename_scenario_file(scenario_id, new_id, svc.scenario_dir)
             if name is not None:
                 doc["name"] = name.strip()
-                write_scenario(doc, new_id, svc.scenario_dir)
+            rename_scenario_file(scenario_id, new_id, svc.scenario_dir, doc=doc if name is not None else None)
             if svc.scenario_id == scenario_id:
                 svc.scenario_id = new_id
                 if name is not None:
                     svc.sim.name = name.strip()
             return {"id": new_id, "name": doc.get("name", new_id), "current": current_info()}
+
+    @app.delete("/api/scenarios/{scenario_id}", status_code=204)
+    def scenario_delete(scenario_id: str, delete_runs: bool = False):
+        """Delete a scenario file (and, with ``delete_runs=true``, its saved runs). The loaded plant is kept."""
+        with lock:
+            delete_scenario(scenario_id, svc.scenario_dir)
+            if delete_runs:
+                for run in list_runs(svc.run_dir, scenario_id):
+                    delete_run(run["id"], svc.run_dir)
+            if svc.scenario_id == scenario_id:
+                svc.scenario_id = None
+        return Response(status_code=204)
 
     @app.post("/api/scenarios/{scenario_id}/load")
     def load_builtin(scenario_id: str):
@@ -512,6 +567,13 @@ def create_app(service: SimulationService | None = None) -> FastAPI:
             svc.install_simulation(sim, "idle")
             svc.scenario_id = scenario_id
             return {"ok": True, "name": sim.name, "assets": len(sim.assets)}
+
+    @app.get("/api/storage")
+    def storage_info():
+        """Resolved storage directories and whether they are writable (for diagnosing deployments)."""
+        cfg = svc.storage or StorageConfig.resolve(scenario_dir=svc.scenario_dir, checkpoint_dir=svc.checkpoint_dir,
+                                                   run_dir=svc.run_dir, env={})
+        return cfg.info()
 
     @app.get("/api/checkpoints")
     def checkpoints():
@@ -532,6 +594,50 @@ def create_app(service: SimulationService | None = None) -> FastAPI:
             sim = load_checkpoint(name, svc.checkpoint_dir)
             svc.install_simulation(sim, "paused" if sim.started else "idle")
             return {"ok": True, "sim_time": sim.now, "status": svc.controller.status}
+
+    @app.delete("/api/checkpoints/{name}", status_code=204)
+    def checkpoint_delete(name: str):
+        delete_checkpoint(name, svc.checkpoint_dir)
+        return Response(status_code=204)
+
+    # ------------------------------------------------------------------ saved runs
+    @app.get("/api/runs")
+    def runs(scenario_id: str | None = None):
+        return list_runs(svc.run_dir, scenario_id)
+
+    @app.post("/api/runs", status_code=201)
+    def run_save(payload: Any = Body(None)):
+        """Save the current run (full state, scenario and metrics). ``{id?, name?, overwrite?}``."""
+        d = body_dict(payload) if payload is not None else {}
+        name = d.get("name")
+        if name is not None and not isinstance(name, str):
+            raise ValidationError("run name must be a string")
+        with lock:
+            return svc.save_run(d.get("id") or None, name=name, overwrite=bool(d.get("overwrite", False)))
+
+    @app.get("/api/runs/{run_id}")
+    def run_get(run_id: str):
+        return read_run_meta(run_id, svc.run_dir)
+
+    @app.get("/api/runs/{run_id}/{kind}")
+    def run_file(run_id: str, kind: str):
+        return read_run_file(run_id, kind, svc.run_dir)
+
+    @app.post("/api/runs/{run_id}/restore")
+    def run_restore(run_id: str):
+        with lock:
+            sim, meta = load_run(run_id, svc.run_dir)
+            svc.install_simulation(sim, "paused" if sim.started else "idle")
+            sid = meta.get("scenario_id")
+            svc.scenario_id = sid if sid and scenario_exists(sid, svc.scenario_dir) else None
+            return {"ok": True, "id": run_id, "sim_time": sim.now, "status": svc.controller.status,
+                    "scenario": current_info()}
+
+    @app.delete("/api/runs/{run_id}", status_code=204)
+    def run_delete(run_id: str):
+        with lock:
+            delete_run(run_id, svc.run_dir)
+        return Response(status_code=204)
 
     # ------------------------------------------------------------------ integration
     @app.get("/api/integration")

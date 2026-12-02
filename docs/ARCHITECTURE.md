@@ -150,15 +150,34 @@ through listeners (`sim.listeners`, called with `(channel, payload)`) or queries
 * **Scenario JSON** (`format: industrial-sim-scenario/v1`): catalog, assets, configs, positions and
   connections, plus asset types, instance bindings, sync settings and dataset definitions. It holds no runtime state. On import, everything is validated before replacing the
   current network.
-* **Scenario files** live in `scenarios/` (`SimulationService(scenario_dir, scenario_id)`). The service
+* **Scenario files** live in the scenario directory resolved by `storage.StorageConfig`
+  (`SIM_DATA_DIR/scenarios`, `SIM_SCENARIO_DIR`, or `scenarios/` in local development;
+  `SimulationService(storage=…, scenario_id=…)`). Built-in scenarios are seeded into a separate
+  scenario directory once (`.seeded-builtins` records them, so files are never overwritten and deleted
+  built-ins are not restored). The service
   tracks the current file id (`None` after an import or before the first save). `POST /api/scenarios`
   writes a new file holding an empty plant; the product catalogue and asset types are copied unless
   `keep_catalog` / `keep_asset_types` are false. `PUT /api/scenarios/{id}` saves (409 unless
-  `overwrite=true` or `id` is the current file), and `POST /api/scenarios/{id}/rename` renames the
-  file and/or the display name. File ids are validated with the same pattern as checkpoint names.
+  `overwrite=true` or `id` is the current file), `POST /api/scenarios/{id}/rename` renames the
+  file and/or the display name (409 if the target exists) and `DELETE /api/scenarios/{id}?delete_runs=`
+  deletes it. File ids are validated with the same pattern as checkpoint names. Invalid files are
+  listed with `valid: false` and an `error`, and loading them returns 422.
   The scenario `description` is exported and loaded with the definition.
 * **Checkpoints** pickle the whole `Simulation` (scheduler, products, history, RNG state), so a run
   continues exactly where it stopped. Names must match `^[A-Za-z0-9_-]{1,64}$`.
+* **Runs** (`runs.py`) reuse the checkpoint pickle in a directory per run:
+  `<run_dir>/<id>/{state.ckpt, scenario.json, metrics.json, run.json}`. `run.json` (scenario id, sim
+  time, status, timestamps) is written last, so an interrupted save is listed as invalid. API:
+  `GET/POST /api/runs`, `GET/DELETE /api/runs/{id}`, `GET /api/runs/{id}/{scenario|metrics}`,
+  `POST /api/runs/{id}/restore`. On shutdown the service autosaves a started run as
+  `autosave-<scenario>` when `autosave` is on (default for `python -m simulator`).
+* **File I/O** goes through `storage.atomic_write` (unique temp file, fsync, rename; temp files are
+  removed on failure) and `storage.fs_errors`, which maps `OSError` to `StoragePermissionError` (503,
+  also read-only filesystems), `StorageFullError` (507) or `StorageError` (500), each with a
+  `detail` and an actionable `hint`. Unexpected exceptions return
+  `{"error": "InternalError", "detail": "<type>: <message>"}` instead of a plain-text 500.
+* **Docker**: application code (and the built-in scenarios) is read-only in `/app`; all state lives in
+  the `/data` volume owned by the runtime user (uid 10001, configurable with `SIM_UID`/`SIM_GID`).
 
 ## Performance
 

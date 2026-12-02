@@ -10,8 +10,15 @@ services:
       - "${SIM_PUBLISH_PORT:-8000}:8000"
     environment:
       SIM_SCENARIO: ${SIM_SCENARIO:-scenario_a_basic_line}
+      SIM_DATA_DIR: /data
+      # Save the current run on shutdown and (optionally) resume it at the next start.
+      SIM_AUTOSAVE: ${SIM_AUTOSAVE:-true}
+      SIM_RESUME_RUN: ${SIM_RESUME_RUN:-}
     volumes:
+      # Scenarios, checkpoints and runs. Survives restarts, rebuilds, `docker compose down` and redeploys
+      # (only `docker compose down -v` / `docker volume rm industrial-simulator_sim-data` deletes it).
       - sim-data:/data
+    stop_grace_period: 30s
     restart: unless-stopped
 
   # Optional MQTT broker: `docker compose --profile mqtt up`.
@@ -26,3 +33,6 @@ services:
 
 volumes:
   sim-data:
+    # Fixed name: the same volume is reused whatever the compose project/directory name is. The default
+    # matches the name previous releases got from a checkout in `industrial-simulator/`, keeping old data.
+    name: ${SIM_VOLUME:-industrial-simulator_sim-data}
