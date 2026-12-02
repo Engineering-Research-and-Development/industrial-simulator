@@ -206,3 +206,11 @@ table.hist.fixed td { overflow: hidden; text-overflow: ellipsis; white-space: no
 .info-body h4 { margin: 10px 0 4px; }.rows .line:has(select.def) { flex-wrap: wrap; }
 .rows .line > select.def { flex: 1 1 170px; min-width: 150px; }
 .dialog:has(select.def) { width: min(820px, 94vw); }
+.form-error { white-space: pre-line; }
+.cond-block { flex: 1; min-width: 0; border: 1px solid #333a45; border-radius: 4px; padding: 6px; background: #1b1f27; }
+.cond-block .line { flex-wrap: wrap; }
+.cond-block .line > .k { flex: 1 1 140px; }
+.cond-block .x.lab { gap: 4px; }
+.expr-cell { display: inline-flex; gap: 4px; flex: 1 1 260px; min-width: 0; }
+.expr-cell .expr { flex: 1; min-width: 0; font-family: monospace; }
+.expr-cell .var-pick { flex: 0 0 96px; }
