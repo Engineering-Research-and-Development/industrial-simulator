@@ -7,16 +7,18 @@ const enc = encodeURIComponent;
 const PROFILE_SECTIONS = ["parameters", "sensors", "composites", "conditions", "behaviors"];
 const OVERRIDABLE = ["sensors", "composites", "conditions", "behaviors"];
 const SECTION_ID = { parameters: "name", sensors: "id", composites: "id", conditions: "id", behaviors: "id" };
+// Profiles reference the data catalogue: "setpoint" (machine parameter), "temp" (sensor measurement) and "health"
+// (composite measurement) must be defined in the Data tab; name, type and unit come from there.
 const PROFILE_SKELETON = {
-  parameters: [{ name: "setpoint", type: "number", unit: "degC", default: 900, min: 0, max: 2000 }],
-  sensors: [{ id: "temp", unit: "degC", sample_interval_s: 5, external_key: "TT101",
+  parameters: [{ parameter: "setpoint", default: 900, min: 0, max: 2000 }],
+  sensors: [{ measurement: "temp", sample_interval_s: 5, external_key: "TT101",
     model: { type: "first_order", target: "param.setpoint", time_constant_s: 30, initial: 20 }, noise_std: 1 }],
-  composites: [{ id: "health", expression: "clamp(sensor.temp / param.setpoint, 0, 1)" }],
+  composites: [{ measurement: "health", expression: "clamp(sensor.temp / param.setpoint, 0, 1)" }],
   conditions: [{ id: "cold", severity: "warning", activation: "sensor.temp < 500", deactivation: "sensor.temp > 520",
     effects: [{ target: "processing_time_s", op: "multiply", value: 1.5 }] }],
   behaviors: [],
 };
-const EXPR_HELP = "Variables: param.<name>, sensor.<id>, composite.<id>, condition.<id> (active?), feature.<name> (speed_pct, processing_time_s, …), " +
+const EXPR_HELP = "Variables (ids from the Data tab): param.<id>, sensor.<id>, composite.<id>, condition.<id> (active?), feature.<name> (speed_pct, processing_time_s, …), " +
   "state.<state>|operational, cycle.active|elapsed_s|progress, recipe.<parameter>|processing_time_s, config.<field>, t (sim time), self (behaviors / sensor models). " +
   "Functions: min max abs clamp avg sum sqrt exp log log10 round floor ceil pow sin cos tanh sigmoid if_ coalesce isnum. " +
   "Operators: + - * / // % ** and or not, comparisons and 'a if cond else b'.";
@@ -308,11 +310,10 @@ async function renderAssetTypes() {
 // sensor definitions edited as rows (advanced fields such as filters, gain or noise are preserved and editable as JSON)
 const SENSOR_MODEL_ARG = { none: ["", "externally fed"], constant: ["value", "value"], expression: ["expression", "expression"],
   first_order: ["target", "target expression, e.g. param.setpoint"], random_walk: ["initial", "initial value"] };
-WIDGETS.sensorDefs = (f, v) => rowsWidget(v || [], (s = { id: "", unit: "", sample_interval_s: 5, model: { type: "none" } }) => {
-  const id = h("input", { value: s.id || "", placeholder: "id", class: "k" });
-  const unit = h("input", { value: s.unit || "", placeholder: "unit", class: "num" });
+WIDGETS.sensorDefs = (f, v, ctx) => rowsWidget(v || [], (s = { measurement: "", sample_interval_s: 5, model: { type: "none" } }) => {
+  const meas = defSelect(ctx, "sensor", s.measurement, { placeholder: "— measurement —" });
   const every = h("input", { type: "number", min: 0.001, step: "any", value: s.sample_interval_s ?? 5, class: "num", title: "sample interval (s)" });
-  const key = h("input", { value: s.external_key && s.external_key !== s.id ? s.external_key : "", placeholder: "ext. key", class: "num", title: "external key (tag)" });
+  const key = h("input", { value: s.external_key && s.external_key !== s.measurement ? s.external_key : "", placeholder: "ext. key", class: "num", title: "external key (tag)" });
   const model = h("select", { class: "op", title: "simulation model" }, Object.keys(SENSOR_MODEL_ARG).map((x) => h("option", { value: x }, x)));
   model.value = s.model?.type || "none";
   const arg = h("input", { class: "val" });
@@ -320,8 +321,9 @@ WIDGETS.sensorDefs = (f, v) => rowsWidget(v || [], (s = { id: "", unit: "", samp
   arg.value = showValue(m.target ?? m.expression ?? m.value ?? m.initial ?? "");
   const sync = () => { arg.placeholder = SENSOR_MODEL_ARG[model.value][1]; arg.style.visibility = model.value === "none" ? "hidden" : "visible"; };
   model.addEventListener("change", sync); sync();
-  return { cells: [id, unit, h("span", { class: "x" }, "every", every, "s"), key, model, arg], get: () => {
-    const out = { ...s, id: id.value.trim(), unit: unit.value.trim(), sample_interval_s: Number(every.value || 1) };
+  return { cells: [meas, infoSpan(ctx, "sensor", meas), h("span", { class: "x" }, "every", every, "s"), key, model, arg], get: () => {
+    const out = { ...s, measurement: meas.value, sample_interval_s: Number(every.value || 1) };
+    for (const k of ["id", "name", "label", "unit", "type", "data_type", "quantity", "description"]) delete out[k];
     if (key.value.trim()) out.external_key = key.value.trim(); else delete out.external_key;
     const mt = model.value, prevM = s.model?.type === mt ? s.model : {};
     if (mt === "none") out.model = { type: "none" };
@@ -331,7 +333,7 @@ WIDGETS.sensorDefs = (f, v) => rowsWidget(v || [], (s = { id: "", unit: "", samp
     else out.model = { step_std: 1, ...prevM, type: mt, initial: Number(arg.value || 0) };
     return out;
   } };
-}, { addLabel: "+ Add sensor", empty: "no sensors" });
+}, { addLabel: "+ Add sensor", empty: NO_DEFS("sensor") });
 STACKED_TYPES.add("sensorDefs");
 
 const TYPE_KINDS_UI = ["producer", "transformer", "conveyor", "splitter", "sink"];
@@ -344,8 +346,10 @@ function typeFields(editing) {
     { key: "description", label: "Description", type: "text", multiline: true },
     { key: "config", label: "Template configuration", type: "kv", addLabel: "+ Add setting",
       help: "Default configuration of every instance (e.g. speed_pct = 80). Instances may override it." },
-    { key: "parameters", label: "Parameters", type: "attrDefs", help: "Typed process parameters (setpoints…) usable as param.<name> in expressions" },
-    { key: "sensors", label: "Sensors", type: "sensorDefs", help: "Measurement points. 'none' = fed by external data; other models simulate the signal" },
+    { key: "parameters", label: "Parameters", type: "paramUsages",
+      help: "Machine parameters from the data catalogue (Data tab), usable as param.<id>. Default and range may only narrow the catalogue definition" },
+    { key: "sensors", label: "Sensors", type: "sensorDefs",
+      help: "Sensor measurements from the data catalogue. 'none' = fed by external data; other models simulate the signal" },
   ];
 }
 function typeToForm(t) {
@@ -353,9 +357,9 @@ function typeToForm(t) {
     parameters: t.profile?.parameters || [], sensors: t.profile?.sensors || [] };
 }
 function typeFromForm(v, base) {
-  const params = (v.parameters || []).map(({ required, ...p }) => p);
+  const params = (v.parameters || []).filter((p) => p.parameter);
   return { id: v.id || slug(v.name || ""), name: v.name, kind: v.kind, description: v.description, config: v.config || {},
-    profile: { ...(base?.profile || {}), parameters: params, sensors: v.sensors || [] } };
+    profile: { ...(base?.profile || {}), parameters: params, sensors: (v.sensors || []).filter((x) => x.measurement) } };
 }
 async function saveType(existing, body) {
   if (existing) { const { id, kind, ...rest } = body; await api("PUT", `/api/asset-types/${enc(existing.id)}`, rest); }
@@ -364,7 +368,8 @@ async function saveType(existing, body) {
   renderAssetTypes();
 }
 // Form-based create / edit. Composites, conditions and behaviors are kept and editable via "Edit as JSON…".
-function typeFormDialog(existing) {
+async function typeFormDialog(existing) {
+  const ctx = await loadCtx();
   const base = existing || { kind: "transformer", config: {}, profile: {} };
   const extra = ["composites", "conditions", "behaviors"].map((s) => [s, (base.profile?.[s] || []).length]).filter(([, n]) => n);
   const form = openFormDialog({
@@ -373,7 +378,7 @@ function typeFormDialog(existing) {
       ? ` Also contains ${extra.map(([s, n]) => `${n} ${s}`).join(", ")} (edit as JSON).` : ""}`
       : "Templates for assets of one class: default configuration plus an industrial profile (parameters, sensors…).",
     fields: typeFields(!!existing), value: existing ? typeToForm(existing) : { kind: "transformer", config: {}, parameters: [], sensors: [] },
-    ctx: { types: [], recipes: [], orders: [] }, submitLabel: existing ? "Save new version" : "Create type",
+    ctx, submitLabel: existing ? "Save new version" : "Create type",
     onBuilt: (f, box) => {
       if (!existing) {
         const [nameIn, idIn] = box.querySelectorAll(".form > .f input");
@@ -394,7 +399,7 @@ function typeFormDialog(existing) {
   });
   return form;
 }
-function typeDialog(existing) { return typeFormDialog(existing); }
+function typeDialog(existing) { return typeFormDialog(existing).catch((e) => toast(e.message)); }
 function typeJsonDialog(existing, draft) {
   const v = draft || (existing ? { name: existing.name, description: existing.description, config: existing.config, profile: existing.profile }
     : { id: "furnace", name: "Furnace", kind: "transformer", description: "", config: { speed_pct: 80 }, profile: PROFILE_SKELETON });
@@ -526,10 +531,10 @@ const DS_FIELDS = (ctx, assets) => [
   { key: "description", label: "Description", type: "text", multiline: true },
   { key: "datasets", label: "Datasets", type: "multi", options: ["sensor", "cycle", "product", "machine"] },
   { key: "assets", label: "Assets", type: "multi", options: assets, help: "none selected = all assets" },
-  { key: "measurements", label: "Measurements", type: "csv", placeholder: "temp, t1.pressure (empty = all)" },
+  { key: "measurements", label: "Measurements", type: "defMulti", which: ["sensor", "composite"], help: "Data catalogue measurements · none selected = all" },
   { key: "include_composites", label: "Composites", type: "bool", checkLabel: "include composite values" },
   { key: "product_types", label: "Product types", type: "multi", options: ctx.types.map((t) => [t.id, t.name]), help: "none selected = all" },
-  { key: "attributes", label: "Attributes", type: "csv", placeholder: "empty = all" },
+  { key: "attributes", label: "Attributes", type: "defMulti", which: ["attribute"], help: "Data catalogue product attributes · none selected = all" },
   { key: "aggregations", label: "Cycle aggregations", type: "multi", options: ["avg", "min", "max", "initial", "final", "count"] },
   { row: "Sensor sampling", fields: [{ key: "sampling_mode", type: "select", options: [["event", "every observation"], ["periodic", "periodic snapshot"], ["both", "both"]] },
     { key: "sampling_interval", type: "number", min: 0.001, step: "any", suffix: "s" }] },
