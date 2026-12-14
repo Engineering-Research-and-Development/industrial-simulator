@@ -224,3 +224,14 @@ table.attrs details > summary { cursor: pointer; }
 ul.tree.lineage li { margin: 2px 0; }
 .rows .line:has(.map-explain) { flex-wrap: wrap; }
 .rows .line .map-explain { flex: 1 0 100%; order: 99; margin: 0 0 4px 2px; font-size: 11px; }
+.form .lbl .req { color: #ff8b8b; }
+.form .help.example { color: #8fa6bd; }
+.form .field-error { color: #ff8b8b; font-size: 11.5px; }
+.form .field-error:empty { display: none; }
+.form .f.invalid input, .form .f.invalid select, .form .f.invalid textarea { border-color: #c75050; }
+.section-intro { margin: 0 0 6px; }
+.ref-box { display: inline-flex; flex: 1 1 200px; min-width: 0; }
+.ref-box > * { flex: 1; min-width: 0; }
+.cond-block .line .ref-box { flex: 1 1 260px; }
+.cond-block > .help { margin: 0 0 4px; }
+.dialog:has(.cond-block) { width: min(820px, 94vw); }

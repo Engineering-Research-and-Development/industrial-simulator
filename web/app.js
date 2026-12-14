@@ -492,6 +492,7 @@ const flatFields = (fields) => fields.flatMap((f) => (f.row ? f.fields : f.secti
 function sectionSummary(fields, cfg, ctx) {
   return flatFields(fields).map((f) => {
     const v = cfg[f.key];
+    if (f.type === "mappings") return `${v?.length ? `${v.length} mapping${v.length === 1 ? "" : "s"}: ${v.map((m) => m.attribute).join(", ")}` : "none configured"}`;
     let txt;
     if (Array.isArray(v)) txt = `${v.length}`;
     else if (v && typeof v === "object") txt = f.key === "speed_model" ? `${(v.points || []).length} pts` : "set";
@@ -504,7 +505,8 @@ function sectionSummary(fields, cfg, ctx) {
   }).join(" · ");
 }
 function openConfigSectionDialog(a, sec, ctx) {
-  openFormDialog({ title: `${a.name} · ${sec.section}`, subtitle: "Changes are applied to the running asset and versioned.",
+  openFormDialog({ title: `${a.name} · ${sec.section}`,
+    subtitle: `${sec.intro ? `${sec.intro} ` : ""}Changes are applied to the asset and versioned${state?.sim?.status === "running" ? "; running cycles are not interrupted" : ""}.`,
     fields: sec.fields, value: a.config, ctx, submitLabel: "Apply",
     onSubmit: async (v) => { await applyConfigPatch(a, v); } });
 }
