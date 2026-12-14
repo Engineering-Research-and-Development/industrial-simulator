@@ -211,14 +211,15 @@ async function renderIndustrialPanel(a, el) {
     : '<p class="hint">no parameters</p>';
   const sectionHtml = (section) => {
     const items = d[section] || [];
-    if (!items.length) return `<p class="hint">none</p>`;
+    const edit = `<div class="row"><button class="small" data-local="${esc(section)}" title="Add or change the ${esc(section)} defined on this asset only">Edit ${esc(section)}…</button></div>`;
+    if (!items.length) return `<p class="hint">none</p>${edit}`;
     return `<table class="hist">${items.map((it) => {
       const key = it[SECTION_ID[section]];
       const canOverride = bound && OVERRIDABLE.includes(section) && it.origin !== "local";
       return `<tr><td><b>${esc(key)}</b> ${originBadge(it.origin)}</td><td>${itemSummary(section, it)}</td><td class="nowrap">
         ${canOverride ? `<button class="small" data-override="${esc(section)}" data-key="${esc(key)}">Override</button>` : ""}
         ${it.origin === "override" ? `<button class="small" data-reset="${esc(section)}" data-key="${esc(key)}">Reset</button>` : ""}</td></tr>`;
-    }).join("")}</table>`;
+    }).join("")}</table>${edit}`;
   };
   const syncHtml = `<div class="adv-row"><span class="adv-sum ind-sync-sum">${syncSummary(d.sync)}</span>
     <button class="small" data-ind="sync-edit">Edit…</button></div>`;
@@ -230,7 +231,7 @@ async function renderIndustrialPanel(a, el) {
     ${["sensors", "composites", "conditions", "behaviors"].map((sec) =>
       openSection(`ind-${sec}`, sectionHtml(sec), `${sec[0].toUpperCase()}${sec.slice(1)} (${(d[sec] || []).length})`)).join("")}
     ${openSection("ind-local", `<p class="help">Instance-specific items (in addition to the type). Keys must not clash with template items.</p>
-      <div class="row"><button data-ind="local">Edit local definitions…</button></div><div id="ind-expr"></div>`, "Local definitions & expression tester")}
+      <div class="row"><button data-ind="local">Edit local definitions…</button><button data-ind="local-json" class="small" title="Advanced">{ } JSON…</button></div><div id="ind-expr"></div>`, "Local definitions & expression tester")}
     <div class="sub">Synchronisation</div>${syncHtml}
     ${openSection("ind-features", `<pre class="ind-features">${esc(pretty(d.last_features || {}))}</pre>`, "Last evaluated features")}`;
   bindSections(el);
@@ -241,6 +242,7 @@ async function renderIndustrialPanel(a, el) {
   el.onclick = (ev) => {
     const b = ev.target.closest("button");
     if (!b) return;
+    if (b.dataset.local) return localDefsDialog(a, d, [b.dataset.local], reload);
     if (b.dataset.override) {
       const sec = b.dataset.override, key = b.dataset.key;
       return openJsonDialog({ title: `Override ${sec.slice(0, -1)} '${key}'`, value: d.overrides?.[sec]?.[key] || {},
@@ -265,13 +267,33 @@ async function renderIndustrialPanel(a, el) {
         });
         return call(() => api("PUT", `/api/assets/${id}/parameters`, vals), "Parameters applied");
       }
-      case "local": return openJsonDialog({ title: `Local definitions of ${a.id}`, value: d.local,
+      case "local": return localDefsDialog(a, d, PROFILE_SECTIONS, reload);
+      case "local-json": return openJsonDialog({ title: `Local definitions of ${a.id}`, value: d.local,
         subtitle: "Sections: parameters, sensors, composites, conditions, behaviors.", extra: h("div", { class: "help" }, EXPR_HELP),
         onSubmit: async (v) => { await api("PUT", `/api/assets/${id}/local`, v); toast("Local definitions saved", true); reload(); } });
       case "sync-edit": return syncDialog(a, d.sync, reload);
     }
   };
   return d;
+}
+
+// Form editor for the definitions local to one asset (the same widgets as the asset type form).
+async function localDefsDialog(a, d, sections, reload) {
+  const ctx = await loadCtx();
+  const draft = typeFields(true).filter((s) => s.section)
+    .map((s) => s.fields[0]).filter((f) => sections.includes(f.key));
+  const intros = typeFields(true).filter((s) => s.section && sections.includes(s.fields[0].key)).map((s) => s.intro);
+  const kind = a.kind;
+  openFormDialog({ title: `${a.name} · ${sections.length === 1 ? sections[0] : "local definitions"}`,
+    subtitle: `${intros.join(" ")} These definitions belong to this asset only (in addition to its asset type).`,
+    fields: draft, value: d.local || {}, ctx, submitLabel: "Save",
+    onSubmit: async (v) => {
+      const body = typeFromForm({ ...v, name: a.name, kind, id: a.id }, { profile: d.local || {} }).profile;
+      const next = { ...(d.local || {}) };
+      for (const s of sections) next[s] = body[s];
+      await api("PUT", `/api/assets/${enc(a.id)}/local`, next);
+      toast("Local definitions saved", true); reload();
+    } });
 }
 
 function saveAsTypeDialog(a, d) {
@@ -337,36 +359,95 @@ WIDGETS.sensorDefs = (f, v, ctx) => rowsWidget(v || [], (s = { measurement: "", 
 STACKED_TYPES.add("sensorDefs");
 
 const TYPE_KINDS_UI = ["producer", "transformer", "conveyor", "splitter", "sink"];
+const KIND_LABELS = { producer: "Producer", transformer: "Transformer", conveyor: "Conveyor", splitter: "Splitter", sink: "Sink" };
+
+// every configuration setting known to the asset forms: key → {label, kinds, field}
+function knownSettings() {
+  const out = {};
+  for (const [kind, schema] of Object.entries(ASSET_SCHEMAS)) {
+    for (const f of flatFields(schema)) {
+      if (!f.key || ["object", "mappings", "attrValues", "conditions", "typeSet"].includes(f.type)) continue;
+      (out[f.key] ||= { label: f.label || f.key, kinds: [], field: f, suffix: f.suffix }).kinds.push(kind);
+    }
+  }
+  return out;
+}
+// default configuration of an asset type: settings are chosen from the ones the asset class understands
+WIDGETS.configSettings = (f, v, ctx) => {
+  const known = knownSettings();
+  return rowsWidget(Object.entries(v || {}), ([k, val] = ["", ""]) => {
+    const key = h("select", { class: "k def" }, h("option", { value: "" }, "— choose a setting —"),
+      Object.entries(known).map(([id, s]) => h("option", { value: id, title: s.kinds.map((x) => KIND_LABELS[x]).join(", ") },
+        `${s.label} (${id}) · ${s.kinds.map((x) => KIND_LABELS[x]).join(", ")}`)));
+    if (k && !known[k]) key.append(h("option", { value: k }, `${k} (custom)`));
+    key.value = k || "";
+    const cell = h("span", { class: "ref-box" });
+    let cur = val;
+    const build = () => {
+      const s = known[key.value]?.field;
+      let el;
+      if (s?.type === "select" && Array.isArray(s.options)) {
+        const opts = s.options.map((o) => (Array.isArray(o) ? o : [o, o]));
+        el = h("select", { class: "k" }, opts.map(([ov, l]) => h("option", { value: String(ov) }, l)));
+        el.value = String(cur);
+      } else el = h("input", { class: "v", value: showValue(cur), placeholder: s?.suffix ? `value (${s.suffix})` : "value", type: ["number", "slider", "percent"].includes(s?.type) ? "number" : "text", step: "any" });
+      el.addEventListener("input", () => (cur = el.value));
+      cell.replaceChildren(el);
+      return el;
+    };
+    let valEl = build();
+    key.addEventListener("change", () => { cur = ""; valEl = build(); });
+    const hint = (id) => known[id]?.field.help || "";
+    key.title = hint(key.value);
+    return { cells: [key, cell], get: () => [key.value, smartParse(String(cell.firstChild.value))] };
+  }, { addLabel: f.addLabel || "+ Add setting", empty: "no default settings – instances start from the built-in defaults",
+    collect: (rows) => Object.fromEntries(rows.filter(([k]) => k)) });
+};
+STACKED_TYPES.add("configSettings");
+
 function typeFields(editing) {
   return [
-    { key: "name", label: "Name", type: "text", placeholder: "e.g. Electric arc furnace", help: "Human-readable name of this reusable machine model." },
-    { key: "id", label: "ID", type: "text", readonly: editing, placeholder: "auto from name", help: editing ? "IDs are immutable" : "Letters, digits, - and _" },
+    { key: "name", label: "Name", type: "text", required: true, placeholder: "e.g. Electric arc furnace",
+      help: "Human-readable name of this reusable machine model.", example: "Electric arc furnace, Rolling mill 2",
+      validate: (v) => (v ? "" : "Name is required.") },
+    { key: "id", label: "ID", type: "text", readonly: editing, placeholder: "auto from name",
+      help: editing ? "IDs are immutable." : "Short unique identifier. Filled in automatically from the name; letters, digits, - and _ only.",
+      example: editing ? null : "electric-arc-furnace",
+      validate: (v, all) => { const id = v || slug(all.name || ""); return id && IDENT_RE.test(id.replace(/-/g, "_")) ? "" : "Use letters, digits, - and _ only (must start with a letter)."; } },
     editing ? { key: "kind", label: "Asset class", type: "text", readonly: true }
-      : { key: "kind", label: "Asset class", type: "select", options: TYPE_KINDS_UI,
-        help: "Behaviour and condition effects are available for producers and transformers." },
-    { key: "description", label: "Description", type: "text", multiline: true },
-    { section: "1. Template configuration", collapsed: true, fields: [
-      { key: "config", label: "Default settings", type: "kv", addLabel: "+ Add setting",
-        help: "Default configuration of every deployed instance, e.g. speed_pct = 80. Instances may override it." }] },
-    { section: "2. Machine parameters", collapsed: true, fields: [
-      { key: "parameters", label: "Parameters", type: "paramUsages",
-        help: "Operating settings from the data catalogue, usable as param.<id> (e.g. setpoint). Default and range may only narrow the catalogue definition." }] },
-    { section: "3. Sensors", collapsed: true, fields: [
-      { key: "sensors", label: "Sensors", type: "sensorDefs",
-        help: "Sensor measurements from the data catalogue, usable as sensor.<id>. 'none' = fed by external data; other models simulate the signal." }] },
-    { section: "4. Composite measurements", collapsed: true, fields: [
+      : { key: "kind", label: "Asset class", type: "select", options: TYPE_KINDS_UI.map((k) => [k, `${KIND_LABELS[k]} – ${KIND_HELP[k]}`]),
+        help: "What kind of machine this template describes. Behaviours and condition effects are available for producers and transformers." },
+    { key: "description", label: "Description", type: "text", multiline: true, placeholder: "What does this machine do?",
+      example: "Melts scrap steel; temperature drives speed and quality." },
+    { section: "1. Template configuration", collapsed: true,
+      intro: "Starting values for every machine deployed from this type. Optional – each instance can still override them.", fields: [
+      { key: "config", label: "Default settings", type: "configSettings", addLabel: "+ Add setting",
+        example: "Speed = 80 (transformer), Defect rate = 0.02 (producer)" }] },
+    { section: "2. Machine parameters", collapsed: true,
+      intro: "Operating settings the machine exposes (for example a temperature set-point). They come from the Data tab; here you may only narrow their default and range.", fields: [
+      { key: "parameters", label: "Parameters", type: "paramUsages", example: "setpoint, default 900, range 600–1200",
+        help: "Usable in formulas as param.<id>." }] },
+    { section: "3. Sensors", collapsed: true,
+      intro: "Signals the machine measures. 'none' means the value is fed from outside; other models simulate the signal.", fields: [
+      { key: "sensors", label: "Sensors", type: "sensorDefs", example: "temperature, simulated, usable as sensor.temperature",
+        help: "Usable in formulas as sensor.<id>." }] },
+    { section: "4. Composite measurements", collapsed: true,
+      intro: "Values calculated from other measurements, for instance a load percentage.", fields: [
       { key: "composites", label: "Composites", type: "compositeDefs",
-        help: "Values calculated from other measurements, usable as composite.<id>. Example: clamp(sensor.temp / param.setpoint, 0, 1)." }] },
-    { section: "5. Working conditions", collapsed: true, fields: [
+        help: "Usable in formulas as composite.<id>.", example: "clamp(sensor.temp / param.setpoint, 0, 1)" }] },
+    { section: "5. Working conditions", collapsed: true,
+      intro: "Rules that classify the machine as normal, warning or critical and can slow, stop or block production.", fields: [
       { key: "conditions", label: "Conditions", type: "conditionDefs",
-        help: "Classify the machine as normal, warning or critical from measurements and parameters. Example: 'overheating', critical, active when sensor.temp > 950, clears when sensor.temp < 900. " +
-          "Optional effects change production (e.g. speed_pct x 0.5, defect_probability + 0.1) or the action stops / blocks the machine. Changes apply from the next cycle; running cycles are never altered." }] },
-    { section: "6. Behaviour", collapsed: true, fields: [
+        help: "Changes apply from the next cycle; running cycles are never altered.",
+        example: "'overheating', critical, active when sensor.temp > 950, clears when sensor.temp < 900; effect: speed_pct × 0.5" }] },
+    { section: "6. Behaviour", collapsed: true,
+      intro: "Formulas that compute a production feature (speed, quality, defect probability…) from measurements and conditions. Evaluated at the start of each cycle.", fields: [
       { key: "behaviors", label: "Behaviour models", type: "behaviorDefs",
-        help: "Compute a production feature (processing time, quality, defect probability, speed...) from parameters, measurements and conditions with a safe expression. " +
-          "Example: output defect_probability = 0.02 + 0.1 * condition.overheating. Evaluated at cycle start." }] },
+        example: "defect_probability = 0.02 + 0.1 * condition.overheating" }] },
   ];
 }
+const KIND_HELP = { producer: "creates products", transformer: "turns inputs into outputs (recipe)", conveyor: "moves products between machines",
+  splitter: "routes products to two outputs", sink: "collects finished products" };
 function typeToForm(t) {
   const p = t.profile || {};
   return { id: t.id, name: t.name, kind: t.kind, description: t.description || "", config: t.config || {},

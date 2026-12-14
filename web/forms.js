@@ -156,49 +156,85 @@ const WIDGETS = {
   mappings(f, v, ctx) {
     // mapped attributes must be declared on the product type (catalogue references)
     const declared = (tid) => (ctx.types || []).filter((t) => !tid || t.id === tid).flatMap((t) => (t.attributes || []).map((a) => a.attribute));
-    ensureDatalist("dl-cycle-fields", MAPPING_CYCLE_FIELDS.map((n) => [n]));
-    catalogueDatalists(ctx);
+    const refChoices = (source) => {
+      switch (source) {
+        case "parameter": return catDefs(ctx, "parameter").map((d) => [d.id, defLabel(d)]);
+        case "measurement": return [...catDefs(ctx, "sensor"), ...catDefs(ctx, "composite")].map((d) => [d.id, defLabel(d)]);
+        case "input": return catDefs(ctx, "attribute").map((d) => [d.id, defLabel(d)]);
+        case "feature": return MAPPING_FEATURES.map((n) => [n, `${n} – ${MAPPING_FEATURE_HELP[n]}`]);
+        case "cycle": return MAPPING_CYCLE_FIELDS.map((n) => [n, n]);
+        case "order": {
+          const keys = [...new Set((ctx.orders || []).flatMap((o) => Object.keys(o.attributes || {})))];
+          return keys.length ? keys.map((k) => [k, k]) : null;
+        }
+        default: return null;
+      }
+    };
     return rowsWidget(v || [], (m = { attribute: "", source: "constant", value: "" }) => {
       const allowed = new Set(declared(f.typeOf?.()));
-      const attr = defSelect(ctx, "attribute", m.attribute, { filter: (d) => allowed.has(d.id), placeholder: "— attribute —" });
-      const src = h("select", { class: "op" }, Object.keys(MAPPING_SOURCES).map((x) => h("option", { value: x }, x)));
+      const attr = defSelect(ctx, "attribute", m.attribute, { filter: (d) => allowed.has(d.id), placeholder: "— choose the product attribute —", cls: "k def" });
+      const src = h("select", { class: "k" }, Object.entries(MAPPING_SOURCES).map(([x, s]) => h("option", { value: x }, s.label)));
       src.value = m.source || "constant";
-      const ref = h("input", { class: "val" });
-      const agg = h("select", { class: "op", title: "aggregation" });
-      const scale = h("input", { type: "number", step: "any", value: m.scale ?? 1, class: "num", title: "scale" });
-      const offset = h("input", { type: "number", step: "any", value: m.offset ?? 0, class: "num", title: "offset" });
-      const miss = h("select", { class: "op", title: "when the value is missing" }, ["default", "skip", "null"].map((x) => h("option", { value: x }, `missing→${x}`)));
+      let cur = m.source === "constant" ? showValue(m.value) : m.source === "expression" ? m.expression || "" : m.ref || "";
+      const refBox = h("span", { class: "ref-box" });
+      let ref = null;
+      const agg = h("select", { class: "op", title: "how the observations of the cycle are combined" });
+      const scale = h("input", { type: "number", step: "any", value: m.scale ?? 1, class: "num", title: "multiplier" });
+      const offset = h("input", { type: "number", step: "any", value: m.offset ?? 0, class: "num", title: "added after the multiplier" });
+      const miss = h("select", { class: "op", title: "what happens when the source has no value" },
+        [["default", "use the default"], ["skip", "leave unchanged"], ["null", "store an empty value"]].map(([x, l]) => h("option", { value: x }, l)));
       miss.value = m.on_missing || "default";
-      const initial = m.source === "constant" ? showValue(m.value) : m.source === "expression" ? m.expression || "" : m.ref || "";
-      ref.value = initial;
-      const sync = () => {
-        const s = MAPPING_SOURCES[src.value];
-        ref.placeholder = s.placeholder;
-        ref.setAttribute("list", MAPPING_REF_LISTS[src.value] || "");
-        agg.replaceChildren(...(s.aggs || []).map((x) => h("option", { value: x }, x)));
-        agg.style.display = s.aggs ? "" : "none";
-        if (s.aggs) agg.value = s.aggs.includes(m.aggregation) ? m.aggregation : s.aggs[0];
-      };
-      src.addEventListener("change", sync); sync();
+      const srcHelp = h("div", { class: "help" });
       const explain = h("div", { class: "map-explain hint" });
       const owner = f.owner || "this asset";
-      const refresh = () => (explain.textContent = mappingExplanation(ctx, {
-        attribute: attr.value.trim(), source: src.value, ref: ref.value.trim(), aggregation: agg.value,
-        scale: Number(scale.value || 1), offset: Number(offset.value || 0), on_missing: miss.value, when: m.when,
-        input_slot: m.input_slot, input_product_type_id: m.input_product_type_id }, owner));
-      for (const el of [attr, src, ref, agg, scale, offset, miss]) { el.addEventListener("input", refresh); el.addEventListener("change", refresh); }
+      const refresh = () => {
+        cur = ref.value.trim?.() ?? ref.value;
+        explain.textContent = mappingExplanation(ctx, {
+          attribute: attr.value.trim(), source: src.value, ref: cur, aggregation: agg.value,
+          scale: Number(scale.value || 1), offset: Number(offset.value || 0), on_missing: miss.value, when: m.when,
+          input_slot: m.input_slot, input_product_type_id: m.input_product_type_id }, owner);
+      };
+      const buildRef = () => {
+        const s = MAPPING_SOURCES[src.value];
+        const choices = refChoices(src.value);
+        if (choices) {
+          ref = h("select", { class: "k def" }, h("option", { value: "" }, s.placeholder),
+            choices.map(([id, label]) => h("option", { value: id }, label)));
+          if (cur && !choices.some(([id]) => id === cur)) ref.append(h("option", { value: cur }, `${cur} (not in catalogue)`));
+          ref.value = cur;
+        } else ref = h("input", { class: "k", value: cur, placeholder: s.placeholder });
+        ref.addEventListener("input", refresh); ref.addEventListener("change", refresh);
+        refBox.replaceChildren(ref);
+        srcHelp.textContent = s.help;
+        agg.replaceChildren(...(s.aggs || []).map(([x, l]) => h("option", { value: x }, l)));
+        if (s.aggs) agg.value = s.aggs.some(([x]) => x === m.aggregation) ? m.aggregation : s.aggs[0][0];
+      };
+      src.addEventListener("change", () => { cur = ""; buildRef(); refresh(); });
+      const aggLab = labelled("combined as", agg);
+      buildRef();
+      aggLab.style.display = MAPPING_SOURCES[src.value].aggs ? "" : "none";
+      src.addEventListener("change", () => (aggLab.style.display = MAPPING_SOURCES[src.value].aggs ? "" : "none"));
+      for (const el of [attr, src, agg, scale, offset, miss]) { el.addEventListener("input", refresh); el.addEventListener("change", refresh); }
       refresh();
-      return { cells: [attr, src, ref, agg, h("span", { class: "x", title: "value × scale + offset" }, "×", scale, "+", offset), miss, explain], get: () => {
+      const block = h("div", { class: "cond-block" },
+        h("div", { class: "line" }, labelled("Fill attribute", attr), labelled("from", src)),
+        h("div", { class: "line" }, labelled("Source", refBox), aggLab),
+        srcHelp,
+        h("details", { class: "maps" }, h("summary", {}, "Adjust value and fallback"),
+          h("div", { class: "line" }, h("span", { class: "x" }, "value ×", scale, "+", offset), labelled("if missing", miss))),
+        explain);
+      return { cells: [block], get: () => {
         const out = { attribute: attr.value.trim(), source: src.value, scale: Number(scale.value || 1),
           offset: Number(offset.value || 0), on_missing: miss.value };
         for (const k of ["when", "default", "label", "input_slot", "input_product_type_id", "weight_attribute"]) if (m[k] !== undefined) out[k] = m[k];
-        if (src.value === "constant") out.value = smartParse(ref.value);
-        else if (src.value === "expression") out.expression = ref.value.trim();
-        else out.ref = ref.value.trim();
+        const raw = ref.value.trim();
+        if (src.value === "constant") out.value = smartParse(raw);
+        else if (src.value === "expression") out.expression = raw;
+        else out.ref = raw;
         if (MAPPING_SOURCES[src.value].aggs) out.aggregation = agg.value;
         return out;
       } };
-    }, { addLabel: "+ Add mapping", empty: "no mappings" });
+    }, { addLabel: "+ Add mapping", empty: "no mappings – products get only the fixed values set on the asset" });
   },
   speedPoints(f, v) {
     return rowsWidget(v || [], (p = [50, 1]) => {
@@ -213,18 +249,26 @@ const WIDGETS = {
   },
 };
 const OPERATOR_LABELS = { eq: "=", ne: "≠", lt: "<", le: "≤", gt: ">", ge: "≥", in: "in", not_in: "not in", exists: "exists" };
+const AGG_LABELS = { final: "final value of the cycle", initial: "first value of the cycle", avg: "average", min: "minimum", max: "maximum",
+  latest: "latest value", count: "number of observations", range: "range (max − min)", first: "first input", last: "last input",
+  sum: "sum", any: "any true", all: "all true", concat: "joined as text", unique: "unique values", majority: "most frequent" };
+const aggOpts = (list) => list.map((x) => [x, AGG_LABELS[x] || x]);
 const MAPPING_SOURCES = {
-  constant: { placeholder: "value" },
-  parameter: { placeholder: "machine parameter id" },
-  measurement: { placeholder: "sensor / composite id", aggs: ["final", "initial", "avg", "min", "max", "latest", "count", "range"] },
-  feature: { placeholder: "feature (speed_pct, processing_time_s…)" },
-  input: { placeholder: "input product attribute id", aggs: ["first", "last", "avg", "min", "max", "sum", "count", "any", "all", "concat", "unique", "majority"] },
-  expression: { placeholder: "e.g. sensor.temp * 1.8 + 32" },
-  order: { placeholder: "order attribute" },
-  cycle: { placeholder: "cycle field (lot_number…)" },
-  condition: { placeholder: "condition id (true while active)" },
+  constant: { label: "a fixed value", placeholder: "value, e.g. 42 or grade-A", help: "Every product gets exactly this value." },
+  parameter: { label: "a machine parameter", placeholder: "— choose a parameter —", help: "Copies the current value of a machine parameter (e.g. the furnace set-point) from the Data catalogue." },
+  measurement: { label: "a sensor / computed measurement", placeholder: "— choose a measurement —", aggs: aggOpts(["final", "initial", "avg", "min", "max", "latest", "count", "range"]),
+    help: "Summarises what the sensor or composite measurement observed while the product was made." },
+  feature: { label: "a production feature", placeholder: "— choose a feature —", help: "Copies a value computed for the cycle, e.g. the speed or processing time that was used." },
+  input: { label: "the input products", placeholder: "— choose an input attribute —", aggs: aggOpts(["first", "last", "avg", "min", "max", "sum", "count", "any", "all", "concat", "unique", "majority"]),
+    help: "Inherits an attribute from the products consumed by the machine; the combination rule applies when several inputs are used." },
+  expression: { label: "a formula", placeholder: "e.g. sensor.temp * 1.8 + 32", help: "Calculates the value with a safe expression using param.<id>, sensor.<id>, composite.<id>, feature.<name>." },
+  order: { label: "the production order", placeholder: "— choose an order attribute —", help: "Copies an attribute of the production order that is being fulfilled." },
+  cycle: { label: "the production cycle", placeholder: "— choose a cycle field —", help: "Copies cycle metadata such as the lot number or start time." },
+  condition: { label: "a working condition", placeholder: "condition id, e.g. overheating", help: "True if the working condition was active during the cycle, false otherwise." },
 };
-const MAPPING_REF_LISTS = { cycle: "dl-cycle-fields", parameter: "dl-cat-params", measurement: "dl-cat-meas", input: "dl-cat-attrs" };
+const MAPPING_FEATURES = ["speed_pct", "time_multiplier", "processing_time_s", "quality_score", "defect_probability", "interval_s", "batch_quantity"];
+const MAPPING_FEATURE_HELP = { speed_pct: "production speed (%)", time_multiplier: "cycle-time multiplier", processing_time_s: "processing time (s)",
+  quality_score: "quality (0–1)", defect_probability: "defect probability (0–1)", interval_s: "production interval (s)", batch_quantity: "batch size" };
 const MAPPING_CYCLE_FIELDS = ["cycle_id", "lot_number", "started_at", "ended_at", "duration_s", "asset_id", "asset_name",
   "recipe_id", "source", "external_cycle_id"];
 // Plain-language explanation of one attribute mapping (mirrors simulator/industrial/provenance.py).
@@ -299,18 +343,21 @@ function buildForm(fields, value, ctx, preview) {
   const el = h("div", { class: "form" });
   const getters = [];
   const conditional = [];
+  const validators = [];   // [field, message element, wrapper]
   const render = (list, parent) => {
     for (const f of list) {
       if (f.section) {
         const d = h("details", { class: "section", open: SECTION_OPEN[f.section] ?? !f.collapsed }, h("summary", {}, f.section));
         d.addEventListener("toggle", () => (SECTION_OPEN[f.section] = d.open));
+        if (f.intro) d.append(h("p", { class: "hint section-intro" }, f.intro));
         parent.append(d); render(f.fields, d);
         continue;
       }
       const parts = f.row ? f.fields : [f];
       const wide = !f.row && STACKED_TYPES.has(f.type);
       const lblText = f.label ?? f.row;
-      const wrap = h("div", { class: `f${wide ? " stack" : ""}${lblText ? "" : " nolabel"}` }, lblText ? h("label", { class: "lbl" }, lblText) : null);
+      const wrap = h("div", { class: `f${wide ? " stack" : ""}${lblText ? "" : " nolabel"}` },
+        lblText ? h("label", { class: "lbl" }, lblText, f.required ? h("span", { class: "req", title: "required" }, " *") : null) : null);
       const body = h("div", { class: "fbody" });
       const inline = h("div", { class: f.row ? "inline" : "" });
       for (const p of parts) {
@@ -320,6 +367,12 @@ function buildForm(fields, value, ctx, preview) {
       }
       body.append(inline);
       if (f.help) body.append(h("div", { class: "help" }, f.help));
+      if (f.example) body.append(h("div", { class: "help example" }, h("b", {}, "Example: "), f.example));
+      if (f.validate) {
+        const msg = h("div", { class: "field-error" });
+        body.append(msg);
+        validators.push([f, msg, wrap]);
+      }
       wrap.append(body);
       if (f.showIf) conditional.push([wrap, f.showIf]);
       parent.append(wrap);
@@ -329,15 +382,33 @@ function buildForm(fields, value, ctx, preview) {
   const get = () => Object.fromEntries(getters.map(([k, g]) => [k, g()]));
   const pv = preview ? h("div", { class: "preview" }) : null;
   if (pv) el.append(pv);
-  const update = () => {
+  const touched = new Set();
+  const check = (all) => {
+    let bad = 0;
+    for (const [f, msg, wrap] of validators) {
+      let vals; try { vals = get(); } catch { continue; }
+      const text = f.validate(vals[f.key], vals) || "";
+      if (text) bad++;
+      const show = all || touched.has(f.key);
+      msg.textContent = show ? text : "";
+      wrap.classList.toggle("invalid", !!(show && text));
+    }
+    return bad;
+  };
+  const update = (ev) => {
     let vals; try { vals = get(); } catch { return; }
     conditional.forEach(([w, cond]) => (w.style.display = cond(vals) ? "" : "none"));
     if (pv) { try { pv.innerHTML = preview(vals, ctx) || ""; } catch { pv.innerHTML = ""; } }
+    if (validators.length) {
+      const key = validators.find(([, , w]) => ev?.target && w.contains(ev.target))?.[0].key;
+      if (key) touched.add(key);
+      check(false);
+    }
   };
   el.addEventListener("input", update);
   el.addEventListener("change", update);
   update();
-  return { el, get };
+  return { el, get, validate: () => check(true) };
 }
 
 // ------------------------------------------------------------------ catalog context & helpers
@@ -385,8 +456,11 @@ const ASSET_SCHEMAS = {
     { key: "production_order_id", label: "Production order", type: "select", options: (c) => c.orders.map((o) => [o.id, o.name === o.id ? o.id : `${o.name} (${o.id})`]) },
     { key: "attributes", label: "Product attributes", type: "attrValues", empty: "none",
       help: "Values stamped on every product. Only attributes declared on the product type (defined in the Data tab) can be set" },
-    { section: "Attribute mappings", collapsed: true, fields: [
-      { key: "attribute_mappings", label: "", type: "mappings", help: "Computed per batch from parameters, sensors, features, cycle metadata or expressions; provenance is recorded on each product" }] },
+    { section: "Attribute mappings", collapsed: true,
+      intro: "Product attributes can be filled automatically each time a batch is produced. Each mapping says which attribute to fill and where its value comes from " +
+        "(a fixed value, a machine parameter, a sensor reading, the input products, a formula…). Where every value came from is recorded on the product.",
+      fields: [
+      { key: "attribute_mappings", label: "", type: "mappings", owner: "this producer" }] },
     { section: "Advanced", collapsed: true, fields: [
       { key: "max_pending_batches", label: "Output buffer", type: "number", int: true, min: 1, suffix: "batches", help: "Producer blocks when this many batches wait for the output conveyor" },
       { key: "start_delay_s", label: "Start delay", type: "number", min: 0, suffix: "s" },
@@ -497,7 +571,9 @@ function openFormDialog({ title, subtitle, fields, value, ctx, preview, submitLa
   const err = h("div", { class: "form-error" });
   const submit = h("button", { type: "button", class: "primary" }, submitLabel);
   submit.onclick = async () => {
-    err.textContent = ""; submit.disabled = true;
+    err.textContent = "";
+    if (form.validate() > 0) { err.textContent = "Please fix the highlighted fields."; return; }
+    submit.disabled = true;
     try { await onSubmit(form.get()); closeModal(); }
     catch (e) { err.textContent = e.message; }
     finally { submit.disabled = false; }
